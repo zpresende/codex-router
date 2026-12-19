@@ -1,0 +1,27 @@
+{
+  "name": "codex-router",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Project-scoped Decisions routing for Codex workers",
+  "license": "MIT",
+  "author": "zpresende",
+  "type": "module",
+  "scripts": {
+    "dev": "bun --no-env-file src/cli.ts",
+    "build": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/cli.ts --outfile dist/codex-router",
+    "typecheck": "bun --bun node_modules/.bin/tsc --noEmit",
+    "fmt": "bun --bun node_modules/.bin/oxfmt --write .",
+    "lint": "bun --bun node_modules/.bin/oxlint src tests",
+    "check": "bun run typecheck && bun run lint && bun --bun node_modules/.bin/oxfmt --check . && bun test"
+  },
+  "dependencies": {
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.3",
+    "oxfmt": "0.78.0",
+    "oxlint": "1.93.0",
+    "typescript": "7.0.2"
+  },
+  "packageManager": "bun@1.4.3"
+}

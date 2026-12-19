@@ -1,0 +1,13 @@
+sequence,trial,profile,model,effort,commands,turnMs,inputTokens,cachedInputTokens,outputTokens,reasoningOutputTokens,correct,checks,passed
+1,diagnosis,routed_sol_high,gpt-6.2-sol,high,1,79154,54719,38897,3287,169,7,7,True
+2,diagnosis,routed_astra_xhigh,gpt-6.3-astra,xhigh,2,38625,31158,19641,1314,306,7,7,True
+3,diagnosis,routed_astra_high,gpt-6.3-astra,high,2,46415,44393,32057,1669,10,7,7,True
+4,diagnosis,routed_astra_high,gpt-6.3-astra,high,1,38203,32626,20782,1398,15,7,7,True
+5,diagnosis,routed_astra_xhigh,gpt-6.3-astra,xhigh,1,28574,20812,9638,993,20,7,7,True
+6,diagnosis,routed_sol_high,gpt-6.2-sol,high,1,86748,55258,39089,3630,108,7,7,True
+1,schedules,routed_astra_max,gpt-6.3-astra,max,3,62724,44081,31283,2368,751,9,9,True
+2,schedules,routed_sol_xhigh,gpt-6.2-sol,xhigh,1,112901,55696,38489,4976,1287,9,9,True
+3,schedules,routed_astra_xhigh,gpt-6.3-astra,xhigh,3,51438,43094,30908,1821,171,9,9,True
+4,schedules,routed_astra_xhigh,gpt-6.3-astra,xhigh,3,55162,43456,30947,2006,166,9,9,True
+5,schedules,routed_sol_xhigh,gpt-6.2-sol,xhigh,4,117958,84705,67201,5003,1121,9,9,True
+6,schedules,routed_astra_max,gpt-6.3-astra,max,4,103333,56599,43460,3880,2166,9,9,True

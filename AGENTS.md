@@ -1,0 +1,91 @@
+# Developing Codex Router
+
+Work directly in this repository. Keep routing off here. The coordinator instructions in
+`src/installation.ts` belong only in projects that explicitly opt in. See [README.md](README.md)
+for setup, CLI usage and project settings.
+
+## Design
+
+Route each new text prompt to the least costly reliable worker, balancing quality, latency and
+subscription usage.
+
+- `src/cli.ts` handles commands and the Codex `UserPromptSubmit` hook. Return the
+  selected profile as developer context or block with a safe, actionable reason on failure.
+- `src/terminal.ts` formats interactive output. Respect `NO_COLOR`, keep hook responses and
+  piped command results machine-readable, and mask API keys with at most eight dots. Show
+  only recognized shortcut prefixes and fixed labels in menus. Support up and down arrows
+  and require Return to confirm. Default to skipping verification and leaving routing off.
+- `src/credentials.ts` handles interactive `setup` and credential selection. Use the environment
+  override, then the checkout's Keychain item, then the shared item. Stop on invalid or
+  inaccessible credentials. Verify before saving only when the user confirms credits and
+  authorizes one synthetic check. Recheck the active account and checkout after verification,
+  including when keeping a saved key. Ask separately before enabling project routing.
+- `src/decision.ts` uses native fetch and GPT-6 Luna via Decisions. Validate named answers against
+  the offered Sol/Astra and effort choices. Never silently substitute a profile.
+- `src/installation.ts` defines the generated files and manifest schema. During development,
+  update templates and tests together. Previous test installations need no migration support.
+- `src/project.ts` manages preflight, installation, status and removal. The target coordinator
+  (Sol Low by default) delegates the full task, passes context and checks evidence. Workers
+  execute directly. Allow one stronger attempt for complexity only. Never retry a refusal or
+  missing permission or information.
+- `src/history.ts` stores opt-in routing metrics in Bun SQLite under Git metadata. Reuse
+  the checkout and metadata paths from one Git lookup per submission. Keep evaluation
+  timings numeric and separate from normal hook output and stored history.
+- `src/followups.ts` keeps opt-in, short-lived profile hints separate from metrics. Match the
+  same chat and effective project notes. Let Decisions judge continuity in the same request
+  using only the previous model and effort as a hint. Avoid language-specific phrase lists.
+  Never read transcripts or store raw identifiers. Only send the base note and the most
+  specific configured directory note to Decisions.
+
+Codex must trust the project and hook. Instructions tell the coordinator to delegate, limit
+retries and prevent workers from delegating again. A route or history entry proves selection
+only. Verify actual model, effort and execution separately when testing integration.
+
+## Protect project data
+
+- Preserve global preferences, existing project configuration and unrelated instructions.
+  Keep installs reversible. Reject conflicts and symlinks, roll back failed edits and test
+  removal against current manifests and generated instructions. Preserve permission bits on
+  replacement and rollback. Validate the installation before credential lookup and before
+  live routing, even if edited settings survived removal. Reject disabled hooks and multi-agent
+  support. Use the quoted `$HOME/.local/bin/codex-router` shortcut in generated commands.
+  Preserve hand edits, history and all Keychain items during removal.
+- Keep Codex signed in with ChatGPT. Use macOS Keychain or `DECISIONS_API_KEY` for Decisions
+  only. Keep keys out of files, logs and Git. Never log prompts, context or raw responses.
+  Preview prints its input. Use synthetic text.
+- Live classification sends submitted text and configured context and can spend API credits.
+  Require explicit authorization, check credits and use an isolated project for live tests.
+
+## Development and review
+
+- Use Bun 1.4.3 and strict TypeScript 7. Use type-only imports, narrow unknown inputs, check
+  indexed access and avoid explicit `any`. Validate external data with Zod 4, the sole direct
+  runtime dependency. Explain additions against startup cost and maintenance burden.
+- Cover behavior changes in `tests/router.test.ts` with Bun Test, injected responses and
+  disposable Git repositories. Exercise failures and preservation as well as success.
+- Keep synthetic targets in `tests/cases.ts` independent of classifier output. Check coverage
+  with `bun --no-env-file tests/evaluate.ts --offline`. The pilot follows real recommendations.
+  Use the separate continuity suite to vary the prior profile independently of earlier
+  responses. See README.md for live run sizes.
+- `tests/outcomes.ts` runs real subscription worker trials only on explicit request. Keep
+  comparisons separate from Decisions classification. Use disposable read-only projects,
+  ephemeral sessions, the generated worker instructions and answer keys fixed in advance.
+  Cross-check calibration keys offline in `tests/outcome-keys.ts`. For diagnosis and schedules,
+  run each profile twice, reversing the order on the second pass.
+  Verify the active profile and turn evidence. Retain scores, timing and usage only.
+- Run `bun run check` for type checking, Oxlint, Oxfmt check-only and offline tests. Verify
+  packaging changes with `bun run build` for the standalone executable. Review changes to
+  `scripts/` carefully. The installer creates a checkout in `~/.local/share/codex-router`
+  and links the binary in `~/.local/bin`.
+  Test installation, linking and unlinking with a temporary home and isolated PATH. Preserve
+  unrelated commands and shell startup files. The enable script only calls `init`.
+  Test credential flows with injected stores and requests. The piped `key` command overwrites
+  the shared key without confirmation.
+- Before handoff, review the diff and untracked files, update affected docs and report checks,
+  failures and unverified assumptions.
+- Keep local Git changes focused. The CLI and worker trials read the version from
+  `package.json`. Update `CHANGELOG.md` with each version bump and keep historical reports
+  labeled with the version tested. Get explicit permission before publishing or pushing.
+
+Update this guide when durable decisions, safeguards or workflows change. Keep session notes
+in the handover or review.
