@@ -1,6 +1,6 @@
 {
   "name": "codex-router",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "description": "Project-scoped Decisions routing for Codex workers",
   "license": "MIT",
@@ -9,6 +9,7 @@
   "scripts": {
     "dev": "bun --no-env-file src/cli.ts",
     "build": "bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig src/cli.ts --outfile dist/codex-router",
+    "package:macos": "zsh -f scripts/package-macos.command",
     "typecheck": "bun --bun node_modules/.bin/tsc --noEmit",
     "fmt": "bun --bun node_modules/.bin/oxfmt --write .",
     "lint": "bun --bun node_modules/.bin/oxlint src tests",

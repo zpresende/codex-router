@@ -4,10 +4,11 @@ import {
   buildRequest,
   configSchema,
   decide,
+  profileLabel,
   RouterError,
   worker,
   type Previous,
-  type RoutingConfig,
+  type Decision,
 } from "./decision";
 import {
   checkWorker,
@@ -16,11 +17,13 @@ import {
   preflight,
   projectPaths,
   type ProjectPaths,
-  projectRoot,
+  configuration,
+  installationInfo,
   remove,
+  setHistory,
   status,
 } from "./project";
-import { routerCommand } from "./installation";
+import { coordinator, routerCommand, type InstallMode } from "./installation";
 import { record, stats } from "./history";
 import { openFollowUps } from "./followups";
 import { credential, runSetup, saveKey } from "./credentials";
@@ -40,28 +43,47 @@ type HookTimes = Partial<Record<"projectMs" | "hintReadMs" | "credentialMs" | "b
 async function classify(
   project: ProjectPaths,
   prompt: string,
-  cfg: RoutingConfig,
+  cfg: ReturnType<typeof routingConfig>,
   {
     times,
     cwd = process.cwd(),
     previous,
-  }: { times?: HookTimes; cwd?: string; previous?: Previous } = {},
-) {
+    manual = false,
+  }: { times?: HookTimes; cwd?: string; previous?: Previous; manual?: boolean } = {},
+): Promise<Decision & { historyWarning?: string }> {
   const start = performance.now();
   const key = await credential(project.root);
   if (times) times.credentialMs = Math.round(performance.now() - start);
   // Keychain may have waited for user interaction while the project changed.
-  const current = routingConfig(project.root, cwd);
+  const current = routingConfig(project, cwd);
   if (
+    current.mode !== cfg.mode ||
     current.context !== cfg.context ||
     current.followUps !== cfg.followUps ||
     current.history !== cfg.history ||
+    current.showRoute !== cfg.showRoute ||
     current.timeoutMs !== cfg.timeoutMs
   )
     throw new RouterError("Routing settings changed during credential lookup. Submit again.");
   const result = await decide(prompt, cfg, key, previous);
   checkWorker(project.root, result.name);
-  if (cfg.history) record(project, result, Boolean(previous));
+  if (cfg.history) {
+    // A user can opt out while Decisions is in flight. Storage is optional,
+    // but validating the selected worker above is mandatory.
+    try {
+      if (
+        installationInfo(project.root)?.mode === cfg.mode &&
+        configuration(project, cfg.mode).history
+      )
+        record(project, result, previous ? "retry" : manual ? "route" : "hook");
+    } catch {
+      return {
+        ...result,
+        historyWarning:
+          "Router history unavailable. Check settings and codex-router.sqlite in Git metadata.",
+      };
+    }
+  }
   return result;
 }
 const errorText = (error: unknown) =>
@@ -84,7 +106,7 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
     if (!event.prompt?.trim()) throw new RouterError("Include a text description for routing.");
     const cwd = event.cwd ?? process.cwd();
     const project = projectPaths(cwd);
-    const cfg: RoutingConfig = routingConfig(project.root, cwd);
+    const cfg = routingConfig(project, cwd);
     const ready = performance.now();
     if (times) times.projectMs = Math.round(ready - start);
     let warning = false;
@@ -104,17 +126,27 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
     } catch {
       warning = true;
     }
+    const visibility =
+      cfg.showRoute === false
+        ? ""
+        : `In your first progress update, briefly mention the selection (${profileLabel(role)}). If you retry, name the new selection too. A selection does not prove execution. Respect requests for exact output or no updates. `;
     const retry =
       role.name === "routed_astra_max"
         ? "No stronger profile is available."
         : `If the worker remains unable to finish due to task difficulty, request at most one retry. Run ${routerCommand} retry ${role.name} complexity in the original working directory. If successful, delegate the original task and unresolved checks to the exact returned worker. Never retry a refusal, missing permission or missing information.`;
     return {
-      systemMessage: warning
-        ? "Router follow-up cache unavailable. Check Git metadata access."
-        : undefined,
+      systemMessage:
+        [
+          result.historyWarning,
+          warning && "Router follow-up cache unavailable. Check Git metadata access.",
+        ]
+          .filter(Boolean)
+          .join(" ") || undefined,
       hookSpecificOutput: {
         hookEventName: "UserPromptSubmit",
-        additionalContext: `Decisions route for this submission only. Main coordinator must delegate the entire task to ${role.name} (${role.model} at ${role.effort}). If unavailable, report the blocker. ${retry} Workers must execute directly without delegation or routing.`,
+        additionalContext:
+          (cfg.mode === "personal" ? coordinator + "\n\n" : "") +
+          `Decisions route for this submission only. Main coordinator must delegate the entire task to ${role.name} (${role.model} at ${role.effort}). If unavailable, report the blocker. ${visibility}${retry} Workers must execute directly without delegation or routing.`,
       },
     };
   } catch (error) {
@@ -142,15 +174,54 @@ export async function main(args: string[]) {
     if (times) console.error(JSON.stringify(times));
     return;
   }
-  if (action === "init" && a === "--dry-run" && args.length <= 3)
-    return preflight(b ?? process.cwd());
+  if (action === "doctor" || action === "stats") {
+    let target: string | undefined;
+    let json = false;
+    let days: number | undefined;
+    for (let i = 1; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--json" && !json) json = true;
+      else if (
+        action === "stats" &&
+        arg === "--days" &&
+        days === undefined &&
+        /^[1-9]\d{0,3}$/.test(args[i + 1] ?? "")
+      )
+        days = Number(args[++i]);
+      else if (arg && !arg.startsWith("-") && !target) target = arg;
+      else
+        throw new RouterError(
+          action === "stats"
+            ? "Usage: codex-router stats [--days 1-9999] [--json] [path]"
+            : "Usage: codex-router doctor [--json] [path]",
+        );
+    }
+    if (action === "stats") return stats(projectPaths(target), days);
+    const { doctor } = await import("./doctor");
+    return doctor(target ?? process.cwd());
+  }
+  if (action === "init") {
+    let mode: InstallMode | undefined;
+    let target: string | undefined;
+    let dryRun = false;
+    for (const arg of args.slice(1)) {
+      if (arg === "--dry-run" && !dryRun) dryRun = true;
+      else if (arg === "--personal" && !mode) mode = "personal";
+      else if (arg === "--team" && !mode) mode = "team";
+      else if (arg && !arg.startsWith("-") && !target) target = arg;
+      else
+        throw new RouterError("Usage: codex-router init [--personal | --team] [--dry-run] [path]");
+    }
+    return (dryRun ? preflight : install)(target ?? process.cwd(), mode);
+  }
+  if (action === "history") {
+    if ((a !== "on" && a !== "off") || args.length > 3 || b?.startsWith("-") || b === "")
+      throw new RouterError("Usage: codex-router history on|off [path]");
+    return setHistory(b ?? process.cwd(), a === "on");
+  }
   if (
     args.length >
-    (action === "retry"
-      ? 3
-      : ["setup", "init", "status", "remove", "preview"].includes(action)
-        ? 2
-        : 1)
+    (action === "retry" ? 3 : ["setup", "status", "remove", "preview"].includes(action) ? 2 : 1)
   )
     throw new RouterError("Unexpected arguments. Try --help.");
   const dir = a ?? process.cwd();
@@ -160,24 +231,22 @@ export async function main(args: string[]) {
       return;
     case "setup":
       return runSetup(a);
-    case "init":
-      return install(dir);
     case "status":
       return status(dir);
     case "remove":
       return remove(dir);
-    case "stats":
-      return stats(projectPaths());
     case "preview": {
       if (a && a !== "--defaults") throw new RouterError("Use preview or preview --defaults.");
       return buildRequest(
         await stdin(),
-        a ? configSchema.parse({}) : routingConfig(projectRoot(), process.cwd()),
+        a ? configSchema.parse({}) : routingConfig(projectPaths(), process.cwd()),
       );
     }
     case "route": {
       const project = projectPaths();
-      return classify(project, await stdin(), routingConfig(project.root, process.cwd()));
+      return classify(project, await stdin(), routingConfig(project, process.cwd()), {
+        manual: true,
+      });
     }
     case "retry": {
       if (!a || b !== "complexity")
@@ -189,7 +258,7 @@ export async function main(args: string[]) {
       return classify(
         project,
         "The previous worker could not finish. Choose a stronger profile for another attempt.",
-        routingConfig(project.root, process.cwd()),
+        routingConfig(project, process.cwd()),
         { previous: { name: a, reason: b } },
       );
     }
@@ -201,8 +270,12 @@ export async function main(args: string[]) {
 }
 if (import.meta.main) {
   try {
-    const result = await main(process.argv.slice(2));
-    if (result !== undefined) console.log(formatResult(result));
+    const args = process.argv.slice(2);
+    const result = await main(args);
+    if (result !== undefined) {
+      if ("checks" in result && !result.ok) process.exitCode = 1;
+      console.log(formatResult(result, args.includes("--json")));
+    }
   } catch (e) {
     const message = errorText(e);
     console.error(process.stderr.isTTY ? terminal(process.stderr).error(message) : message);

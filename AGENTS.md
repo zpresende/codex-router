@@ -11,6 +11,11 @@ subscription usage.
 
 - `src/cli.ts` handles commands and the Codex `UserPromptSubmit` hook. Return the
   selected profile as developer context or block with a safe, actionable reason on failure.
+  Ask the coordinator to surface the selection unless `showRoute` is false. Reserve
+  `systemMessage` for warnings.
+- `src/doctor.ts` runs read-only local diagnostics. Reuse the installation checks and
+  credential selection order. Skip credential lookup on local failures. Report only the
+  key source. Never open databases, run workers or send requests during diagnosis.
 - `src/terminal.ts` formats interactive output. Respect `NO_COLOR`, keep hook responses and
   piped command results machine-readable, and mask API keys with at most eight dots. Show
   only recognized shortcut prefixes and fixed labels in menus. Support up and down arrows
@@ -24,6 +29,14 @@ subscription usage.
   the offered Sol/Astra and effort choices. Never silently substitute a profile.
 - `src/installation.ts` defines the generated files and manifest schema. During development,
   update templates and tests together. Previous test installations need no migration support.
+  Team mode (plain `init` or `--team`) puts coordinator instructions in `AGENTS.md`.
+  Personal mode (`init --personal`) sends those instructions only through the submission
+  hook. Keep its exact exclusions in a self-ignoring `.codex/.gitignore` per checkout.
+  Verify Git visibility on install and status, keeping index checks off the submission path.
+  Never stage files, hide unrelated changes or modify shared Git settings. Store Personal
+  settings in `codex-router-settings.json` in the worktree-specific Git directory. Team
+  settings use `.codex/router.json`. Stage temporary settings writes in Git metadata and
+  preserve edited settings on removal. Key scope and installation mode are independent.
 - `src/project.ts` manages preflight, installation, status and removal. The target coordinator
   (Sol Low by default) delegates the full task, passes context and checks evidence. Workers
   execute directly. Allow one stronger attempt for complexity only. Never retry a refusal or
@@ -31,6 +44,10 @@ subscription usage.
 - `src/history.ts` stores opt-in routing metrics in Bun SQLite under Git metadata. Reuse
   the checkout and metadata paths from one Git lookup per submission. Keep evaluation
   timings numeric and separate from normal hook output and stored history.
+  Keep stats read-only. Distinguish submissions, manual routes and retries. Estimate
+  Decisions cost only for reported input tokens and show coverage. History toggles edit
+  only the active history setting and preserve existing records. Recheck the preference
+  after Decisions responds. Warn on history failures without discarding a validated route.
 - `src/followups.ts` keeps opt-in, short-lived profile hints separate from metrics. Match the
   same chat and effective project notes. Let Decisions judge continuity in the same request
   using only the previous model and effort as a hint. Avoid language-specific phrase lists.
@@ -75,8 +92,11 @@ only. Verify actual model, effort and execution separately when testing integrat
   Verify the active profile and turn evidence. Retain scores, timing and usage only.
 - Run `bun run check` for type checking, Oxlint, Oxfmt check-only and offline tests. Verify
   packaging changes with `bun run build` for the standalone executable. Review changes to
-  `scripts/` carefully. The installer creates a checkout in `~/.local/share/codex-router`
-  and links the binary in `~/.local/bin`.
+  `scripts/` carefully. The source installer creates a checkout in `~/.local/share/codex-router`
+  and links the binary in `~/.local/bin`. The precompiled installer writes a standalone file
+  there. Run `bun run package:macos` to prepare both architectures, the versioned download
+  URLs and checksums in `dist/macos/`. Test the generated installer with `--local` and use
+  mocked downloads in offline tests. See [release packaging](docs/reference.md#prepare-macos-release-assets).
   Test installation, linking and unlinking with a temporary home and isolated PATH. Preserve
   unrelated commands and shell startup files. The enable script only calls `init`.
   Test credential flows with injected stores and requests. The piped `key` command overwrites

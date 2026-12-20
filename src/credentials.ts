@@ -1,7 +1,7 @@
 import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { configSchema, decide, RouterError, type Send } from "./decision";
+import { configSchema, decide, estimatedStandardUsd, RouterError, type Send } from "./decision";
 import { hash, manifest } from "./installation";
 import { ask, terminal } from "./terminal";
 import { install, projectRoot, findProjectRoot } from "./project";
@@ -42,7 +42,7 @@ function validate(value: string | null, message: string) {
   return key.data;
 }
 
-async function readKey(store: Store, name: string) {
+async function readKey(store: Pick<Store, "get">, name: string) {
   try {
     return await store.get(name);
   } catch {
@@ -54,15 +54,25 @@ const invalidEnv = "Invalid DECISIONS_API_KEY. Correct it or unset it.";
 const missing = "Run codex-router setup in a terminal or set DECISIONS_API_KEY.";
 const invalidSaved = "This saved API key is invalid. Run codex-router setup to replace it.";
 
-export async function credential(
+async function resolveCredential(
   root: string,
-  store = macStore,
+  store: Pick<Store, "get"> | undefined = macStore,
   env = process.env.DECISIONS_API_KEY,
-) {
-  if (env) return validate(env, invalidEnv);
+): Promise<Pick<Selection, "source" | "key">> {
+  if (env) return { source: "DECISIONS_API_KEY", key: validate(env, invalidEnv) };
   if (!store) throw new RouterError(missing);
-  const key = (await readKey(store, projectAccount(root))) ?? (await readKey(store, shared));
-  return validate(key, key === null ? missing : invalidSaved);
+  const project = await readKey(store, projectAccount(root));
+  if (project !== null) return { source: "project", key: validate(project, invalidSaved) };
+  const key = await readKey(store, shared);
+  return { source: "shared", key: validate(key, key === null ? missing : invalidSaved) };
+}
+
+export async function credential(...args: Parameters<typeof resolveCredential>) {
+  return (await resolveCredential(...args)).key;
+}
+
+export async function credentialSource(...args: Parameters<typeof resolveCredential>) {
+  return (await resolveCredential(...args)).source;
 }
 
 async function writeKey(store: Store, name: string, value: string | null) {
@@ -99,6 +109,15 @@ type Selection = {
   changes: Change[];
 };
 const cancelled = "Setup cancelled. No keys were changed.";
+const keyGuide = [
+  "Codex Router uses OpenAI Decisions to choose a worker for each prompt.",
+  "Open https://platform.openai.com/api-keys",
+  "Select your API project and click Create new secret key.",
+  "Permissions → Restricted → Model capabilities → Decisions → Request",
+  "Allow only POST /v1/decisions. Leave other permissions at None.",
+  "Monthly spend limit → Set hard limit. Consider $1/month if available.",
+  "Click Create secret key and copy it.",
+].join("\n");
 
 async function selectKey(
   store: Store,
@@ -144,12 +163,11 @@ async function selectKey(
     ? null
     : validate(
         await ask(
-          (current === null
-            ? "Codex Router uses OpenAI Decisions to choose a model for each task.\n" +
-              "Create a key at https://platform.openai.com/api-keys\n"
-            : !project
-              ? "This will replace the default key for every project that uses it.\n"
-              : "") + "Paste your OpenAI API key and press Return. Your key stays masked.",
+          (current !== null && !project
+            ? "This will replace the default key for every project that uses it.\n"
+            : "") +
+            keyGuide +
+            "\nPaste your OpenAI API key and press Return. Your key stays masked.",
           "API key",
         ),
         "The key is empty or invalid. No keys were changed.",
@@ -254,8 +272,12 @@ export async function configure({ root, env, store, ask, send }: SetupOptions) {
       (env
         ? "DECISIONS_API_KEY takes priority. Unset it to use or change keys in Keychain.\n"
         : "") +
-        "One request to OpenAI Decisions may use API credits.\n" +
-        "Check your credits before choosing “Send test request”.",
+        "OpenAI bills Decisions separately from your ChatGPT subscription.\n" +
+        "Each routed prompt or retry makes one request. At the standard rate, " +
+        `1,000 requests with 1,000 uncached input tokens each cost about $${estimatedStandardUsd(1_000_000).toFixed(2)}.\n` +
+        "The optional test sends one sample request that may use API credits.\n" +
+        "Check your credits before choosing “Send test request”.\n" +
+        "https://platform.openai.com/settings/organization/billing/credit-grants",
       "Test your key (optional)",
       [
         [["skip"], "Skip test"],
@@ -336,6 +358,13 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
           `  ${latencyMs} ms` + (inputTokens === null ? "" : `  ·  ${inputTokens} input tokens`),
         ),
     );
+    if (inputTokens !== null)
+      write(
+        paragraph(
+          `Estimated test cost · $${estimatedStandardUsd(inputTokens).toFixed(7)} at the standard uncached rate`,
+        ),
+      );
+    write(paragraph("Review actual API usage at https://platform.openai.com/usage"));
   } else write(muted("     Verification skipped."));
   if (!root) {
     write(
@@ -352,16 +381,19 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
   )
     return;
   const answer = await ask(
-    "Setup will add a hook, worker profiles and project instructions.\n" +
+    "Personal keeps routing files out of Git and leaves AGENTS.md unchanged.\n" +
+      "Team adds instructions to AGENTS.md and creates files you can commit.\n" +
       "Once approved in Codex, the hook sends your prompts and any project notes you configure to OpenAI Decisions.\n" +
       "Would you like to enable routing in this project?",
     "Project routing",
     [
       [no, "Leave routing off"],
-      [yes, "Enable routing"],
+      [["p", "personal"], "Personal · This checkout only"],
+      [["t", "team"], "Team · Review changes for Git"],
     ],
   );
-  if (yes.includes(answer.toLowerCase())) return install(root);
+  if (answer === "p") return install(root, "personal");
+  if (answer === "t") return install(root, "team");
   write("  Routing remains disabled.\n");
 }
 

@@ -1,0 +1,255 @@
+import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { version } from "../package.json";
+import { credentialSource } from "./credentials";
+import { RouterError, workers } from "./decision";
+import { location } from "./history";
+import type { InstallMode } from "./installation";
+import {
+  checkHook,
+  checkInstructions,
+  checkProjectConfig,
+  checkVisibility,
+  checkWorker,
+  configuration,
+  disabledUserFeatures,
+  installationInfo,
+  projectPaths,
+  verifyShortcut,
+} from "./project";
+
+type Source = Awaited<ReturnType<typeof credentialSource>>;
+type Check = {
+  id: string;
+  status: "pass" | "warn" | "fail" | "skip";
+  message: string;
+  fix?: string;
+};
+type Options = {
+  home?: string;
+  codexHome?: string;
+  path?: string;
+  lookup?: (root: string) => Promise<Source>;
+};
+
+// No API requests, setup prompts or database opens. Keep private notes,
+// credential material and arbitrary exception text out of the report.
+export async function doctor(target: string, options: Options = {}) {
+  const checks: Check[] = [];
+  let mode: InstallMode | null = null;
+  let source: Source | null = null;
+  const report = (id: string, status: Check["status"], message: string, fix?: string) =>
+    checks.push({ id, status, message, fix });
+  const failed = () => checks.some((check) => check.status === "fail");
+  function inspect<T>(
+    id: string,
+    run: () => T,
+    success: string | ((value: T) => string),
+    fix?: string,
+  ) {
+    try {
+      const value = run();
+      report(id, "pass", typeof success === "string" ? success : success(value));
+      return value;
+    } catch (error) {
+      report(id, "fail", error instanceof RouterError ? error.message : "Local check failed.", fix);
+      return undefined;
+    }
+  }
+
+  const which = (name: string) => Bun.which(name, { PATH: options.path ?? process.env.PATH });
+  const shortcut = inspect(
+    "cli",
+    () => verifyShortcut(options.home),
+    "Executable found at ~/.local/bin/codex-router.",
+    "Check file permissions. Reinstall the CLI or relink the built checkout.",
+  );
+  const command = which("codex-router");
+  if (shortcut) {
+    if (!command)
+      report(
+        "path",
+        "warn",
+        "codex-router is missing from PATH.",
+        'Add export PATH="$HOME/.local/bin:$PATH" to ~/.zshrc and open a new terminal.',
+      );
+    else {
+      try {
+        if (realpathSync(command) !== shortcut)
+          report(
+            "path",
+            "warn",
+            "Another codex-router comes first on PATH.",
+            "Put ~/.local/bin first and reopen your terminal.",
+          );
+        else report("path", "pass", "Terminal and hook use the same executable.");
+      } catch {
+        report("path", "warn", "Cannot resolve codex-router on PATH.", "Check your shell PATH.");
+      }
+    }
+  }
+  if (!which("codex"))
+    report(
+      "codex",
+      "warn",
+      "Codex CLI is missing from PATH.",
+      "Check your Codex installation and shell PATH.",
+    );
+  else report("codex", "pass", "Codex CLI found on PATH.");
+
+  const home = options.home ?? process.env.HOME;
+  const codexHome = options.codexHome ?? process.env.CODEX_HOME;
+  if (home) {
+    try {
+      const disabled = disabledUserFeatures(home, codexHome);
+      if (disabled.length)
+        report(
+          "userConfig",
+          "warn",
+          `Codex user settings disable ${disabled.join(", ")}.`,
+          "Check that hooks and subagents are enabled in your active Codex session.",
+        );
+    } catch {
+      report(
+        "userConfig",
+        "warn",
+        "Could not check Codex user settings.",
+        "Check config.toml in your Codex home for invalid TOML, links or permission issues.",
+      );
+    }
+  }
+
+  const project = inspect(
+    "project",
+    () => {
+      if (!which("git")) throw new RouterError("Git is missing from PATH.");
+      if (!statSync(target, { throwIfNoEntry: false })?.isDirectory())
+        throw new RouterError("Choose an existing project directory.");
+      return projectPaths(target);
+    },
+    "Git checkout found.",
+    "Check Git and run codex-router doctor in a local repository.",
+  );
+
+  if (project) {
+    const { root, gitDir } = project;
+    const info = inspect(
+      "installation",
+      () => {
+        const found = installationInfo(root);
+        if (!found)
+          throw new RouterError(
+            "Routing is not installed. To enable it, run codex-router setup in this project.",
+          );
+        return found;
+      },
+      (value) => (value.mode === "personal" ? "Personal installation." : "Team installation."),
+    );
+    if (info) {
+      mode = info.mode;
+      const cfg = inspect(
+        "settings",
+        () => configuration(project, info.mode),
+        (value) =>
+          `Router settings valid · ${value.timeoutMs} ms timeout · History ${value.history ? "on" : "off"} · Follow-ups ${value.followUps ? "on" : "off"}`,
+        "Review the router settings for this installation mode.",
+      );
+      const instructions = inspect(
+        "instructions",
+        () => checkInstructions(root, info),
+        info.mode === "personal"
+          ? "Personal routing instructions and exclusions valid."
+          : "Coordinator instructions present in AGENTS.md.",
+        "Restore the generated rules from a trusted copy. Preserve unrelated edits.",
+      );
+      const solLow = inspect(
+        "config",
+        () => checkProjectConfig(root, info, instructions ?? ""),
+        "Project configuration supports hooks and workers.",
+        "Check .codex/config.toml, project overrides and conflicting agents.",
+      );
+      if (solLow === false)
+        report(
+          "coordinator",
+          "warn",
+          "Project configuration does not specify Sol Low.",
+          "Check the coordinator in Codex. Existing preferences take precedence.",
+        );
+      inspect(
+        "hook",
+        () => checkHook(root),
+        "Submission hook matches the installed CLI.",
+        "Review .codex/hooks.json and restore the managed hook.",
+      );
+      inspect(
+        "workers",
+        () => {
+          for (const worker of workers) checkWorker(root, worker.name);
+        },
+        `All ${workers.length} worker profiles match.`,
+        "Restore the expected definitions under .codex/agents/.",
+      );
+      const ignored = inspect(
+        "visibility",
+        () => checkVisibility(root, info),
+        "Git visibility checked.",
+        "Review git status and ignore rules before sharing or removing files.",
+      );
+      if (ignored?.length)
+        report(
+          "ignored",
+          "warn",
+          `Git ignores ${ignored.length} team file(s).`,
+          "Review ignoredTeamFiles in the piped output of codex-router status before sharing.",
+        );
+      if (cfg?.history || cfg?.followUps) {
+        inspect(
+          "storage",
+          () => {
+            accessSync(gitDir, constants.W_OK | constants.X_OK);
+            for (const file of [
+              ...(cfg.history ? ["codex-router.sqlite" as const] : []),
+              ...(cfg.followUps ? ["codex-router-followups.sqlite" as const] : []),
+            ]) {
+              const path = location(project, file);
+              if (existsSync(path)) accessSync(path, constants.R_OK | constants.W_OK);
+            }
+          },
+          "Local storage paths accessible.",
+          "Check Git metadata permissions and router database paths.",
+        );
+      }
+    }
+  }
+
+  if (!project || failed()) {
+    report("credentials", "skip", "Fix the local errors before checking credentials.");
+  } else {
+    try {
+      source = await (options.lookup ?? credentialSource)(project.root);
+      const labels = {
+        DECISIONS_API_KEY: "DECISIONS_API_KEY override",
+        project: "Project Keychain key",
+        shared: "Default Keychain key",
+      };
+      report("credentials", "pass", `${labels[source]} available locally.`);
+    } catch (error) {
+      report(
+        "credentials",
+        "fail",
+        error instanceof RouterError ? error.message : "Could not read the active key.",
+      );
+    }
+  }
+  return {
+    version,
+    ok: !failed(),
+    root: project?.root ?? null,
+    mode,
+    credentialSource: source,
+    checks,
+    manual: [
+      "Check ChatGPT sign-in, project trust and hook approval in Codex (/hooks).",
+      "Offline only. API access, credits and worker execution were not tested.",
+    ],
+  };
+}

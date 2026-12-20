@@ -2,7 +2,14 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
-import { buildRequest, configSchema, efforts, worker, RouterError } from "../src/decision";
+import {
+  buildRequest,
+  configSchema,
+  efforts,
+  estimatedStandardUsd,
+  worker,
+  RouterError,
+} from "../src/decision";
 import { stats } from "../src/history";
 import { projectPaths } from "../src/project";
 import { openFollowUps } from "../src/followups";
@@ -160,7 +167,7 @@ export function evaluate(
     requests: rows.length,
     tokens,
     // These short inputs are below the 1,024-token shared-prefix cache threshold.
-    estimatedStandardUsd: tokens / 10_000_000,
+    estimatedStandardUsd: estimatedStandardUsd(tokens),
     rows,
   };
 }

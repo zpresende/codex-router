@@ -24,11 +24,13 @@ import {
   efforts,
   models,
   parseDecision,
+  RouterError,
   workers,
   type Decision,
 } from "../src/decision";
 import { hook, main } from "../src/cli";
-import { configure, credential, setupTarget } from "../src/credentials";
+import { configure, credential, credentialSource, setupTarget } from "../src/credentials";
+import { doctor } from "../src/doctor";
 import {
   checkWorker,
   configuration,
@@ -528,7 +530,7 @@ describe("project lifecycle", () => {
       workers: 10,
       history: false,
     });
-    expect(configuration(root).context).toBe("");
+    expect(configuration(projectPaths(root), "team").context).toBe("");
     expect(() => install(root)).toThrow();
     expect(readFileSync(file, "utf8")).toContain(prior);
     expect(readFileSync(cfg, "utf8")).toBe(settings);
@@ -564,7 +566,7 @@ describe("project lifecycle", () => {
     install(root);
     const cfg = join(root, ".codex/router.json");
     writeFileSync(cfg, JSON.stringify(config));
-    expect(configuration(root)).toEqual(config);
+    expect(configuration(projectPaths(root), "team")).toEqual(config);
     expect(remove(root).retainedEditedSettings).toBe(true);
     expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
     expect(existsSync(join(root, ".codex/hooks.json"))).toBe(false);
@@ -572,9 +574,9 @@ describe("project lifecycle", () => {
   test("history is opt-in and stores only metrics", () => {
     const root = fixture();
     install(root);
-    expect(configuration(root).history).toBe(false);
+    expect(configuration(projectPaths(root), "team").history).toBe(false);
     expect(stats(projectPaths(root)).routes).toHaveLength(0);
-    record(projectPaths(root), { ...route, ...{ prompt } }, false);
+    record(projectPaths(root), { ...route, ...{ prompt } }, "hook");
     expect(stats(projectPaths(root)).routes).toMatchObject([
       { worker: route.name, requests: 1, retries: 0, mean_ms: 45, known_input_tokens: 110 },
     ]);
@@ -604,7 +606,7 @@ describe("project lifecycle", () => {
       }),
       async (project) => {
         expect(project).toEqual(expected);
-        record(project, route, false);
+        record(project, route, "hook");
         return route;
       },
     );
@@ -617,7 +619,7 @@ describe("project lifecycle", () => {
     const outside = join(parent, "outside");
     writeFileSync(outside, "safe");
     symlinkSync(outside, history);
-    expect(() => record(expected, route, false)).toThrow("regular file");
+    expect(() => record(expected, route, "hook")).toThrow("regular file");
     expect(() => stats(expected)).toThrow("regular file");
     expect(readFileSync(outside, "utf8")).toBe("safe");
   });
@@ -634,6 +636,971 @@ function snapshot(root: string) {
     .sort()
     .map((path) => [path.slice(root.length), readFileSync(path, "hex")]);
 }
+
+describe("routing visibility and usage", () => {
+  const file = ".codex/router.json";
+  const cli = [process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts")];
+  const high = { ...route, name: "routed_astra_high", model: models[1], effort: "high" } as const;
+  test("the coordinator gets a selection update, never a success warning or execution claim", async () => {
+    for (const mode of ["personal", "team"] as const) {
+      const root = fixture();
+      const { settingsPath } = install(root, mode);
+      expect(status(root)).toMatchObject({ showRoute: true, history: false });
+      const result = await hook(event(root), async () => high);
+      expect(result.systemMessage).toBeUndefined();
+      const instructions = result.hookSpecificOutput?.additionalContext;
+      expect(instructions).toContain("first progress update");
+      expect(instructions).toContain("Astra High");
+      expect(instructions).toContain("does not prove execution");
+      expect(instructions).toContain("If you retry");
+      writeFileSync(settingsPath, '{"showRoute":false}');
+      const quiet = await hook(event(root), async () => high);
+      expect(quiet.hookSpecificOutput?.additionalContext).not.toContain("first progress update");
+      expect(quiet.hookSpecificOutput?.additionalContext).toContain(high.name);
+      expect(status(root)).toMatchObject({ showRoute: false });
+      writeFileSync(settingsPath, '{"showRoute":1}');
+      expect((await hook(event(root), async () => route)).decision).toBe("block");
+    }
+  });
+  test("history changes preserve custom JSON, permissions, Git visibility and retained records", async () => {
+    for (const mode of ["personal", "team"] as const) {
+      const root = fixture();
+      const { settingsPath: path } = install(root, mode);
+      const before = JSON.stringify(
+        {
+          context: 'Keep "history": false intact',
+          directoryContexts: { history: "private" },
+          showRoute: false,
+          history: false,
+        },
+        null,
+        4,
+      ).replaceAll("\n", "\r\n");
+      writeFileSync(path, before);
+      chmodSync(path, 0o640);
+      const nested = join(root, "sub");
+      mkdirSync(nested);
+      const enable = ["history", "on", nested];
+      expect(await main(enable)).toEqual({ mode, history: true, changed: true });
+      expect(await main(enable)).toEqual({ mode, history: true, changed: false });
+      expect(readFileSync(path, "utf8")).toBe(
+        before.replace('"history": false\r', '"history": true\r'),
+      );
+      expect(statSync(path).mode & 0o777).toBe(0o640);
+      const project = projectPaths(nested);
+      expect(stats(project)).toMatchObject({
+        history: "on",
+        routes: [],
+        recent: [],
+        totals: { requests: 0, mean_ms: null, estimated_standard_usd: null },
+      });
+      expect(existsSync(join(project.gitDir, "codex-router.sqlite"))).toBe(false);
+      record(project, route, "hook");
+      await main(["history", "off", root]);
+      expect(readFileSync(path, "utf8")).toBe(before);
+      expect(stats(project)).toMatchObject({ history: "off", totals: { requests: 1 } });
+      if (mode === "personal")
+        expect(Bun.spawnSync(["git", "status", "--porcelain"], { cwd: root }).stdout.length).toBe(
+          0,
+        );
+      remove(root);
+      expect(stats(project)).toMatchObject({ history: "uninstalled", totals: { requests: 1 } });
+      await expect(main(enable)).rejects.toThrow("setup");
+      expect(readFileSync(path, "utf8")).toBe(before);
+    }
+  });
+  test("handles omitted and escaped fields and refuses ambiguous, linked or broken settings", async () => {
+    const root = fixture();
+    install(root);
+    const path = join(root, file);
+    const enable = ["history", "on", root];
+    for (const raw of ["{}", '{\n  "context": "private"\n}', '{"hist\\u006fry":false}']) {
+      writeFileSync(path, raw);
+      await main(enable);
+      expect(configuration(projectPaths(root), "team").history).toBe(true);
+      if (raw.includes("private"))
+        expect(readFileSync(path, "utf8")).toContain('"context": "private"');
+    }
+    for (const raw of ['{"history":true,"history":false}', '{"history":"false"}', "{"]) {
+      writeFileSync(path, raw);
+      await expect(main(enable)).rejects.toThrow();
+      expect(readFileSync(path, "utf8")).toBe(raw);
+    }
+    rmSync(path);
+    const other = join(fixture(), "settings");
+    writeFileSync(other, "{}");
+    symlinkSync(other, path);
+    await expect(main(enable)).rejects.toThrow("symbolic link");
+    expect(readFileSync(other, "utf8")).toBe("{}");
+    rmSync(path);
+    writeFileSync(path, "{}");
+    rmSync(join(root, ".codex/hooks.json"));
+    await expect(main(enable)).rejects.toThrow("hook");
+    expect(readFileSync(path, "utf8")).toBe("{}");
+  });
+  test("real CLI classification records only successful opt-in selections with the right source", async () => {
+    const root = fixture();
+    const { settingsPath } = install(root, "personal");
+    const project = projectPaths(root);
+    const history = join(project.gitDir, "codex-router.sqlite");
+    writeFileSync(settingsPath, '{"context":"private-synthetic-note"}');
+    const run = (args: string[], fail = false) => {
+      const answers =
+        args[0] === "retry"
+          ? [answer("retry", high.name)]
+          : [answer("model", route.model), answer("effort", route.effort)];
+      const script = `
+        globalThis.fetch=async()=>Response.json(${JSON.stringify({ answers: fail ? [] : answers, usage: { input_tokens: 50 } })});
+        const {main}=await import(${JSON.stringify(join(import.meta.dir, "../src/cli.ts"))});
+        await main(${JSON.stringify(args)});
+      `;
+      return Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+        cwd: root,
+        env: { PATH: process.env.PATH, DECISIONS_API_KEY: "synthetic-placeholder" },
+        stdin: Buffer.from(args[0] === "hook" ? event(root) : prompt),
+      });
+    };
+    expect(run(["hook"]).exitCode).toBe(0);
+    expect(existsSync(history)).toBe(false);
+    await main(["history", "on", root]);
+    expect(JSON.parse(run(["hook"], true).stdout.toString()).decision).toBe("block");
+    expect(existsSync(history)).toBe(false);
+    expect(
+      JSON.parse(run(["hook"]).stdout.toString()).hookSpecificOutput.additionalContext,
+    ).toContain("Sol Low");
+    expect(run(["route"]).exitCode).toBe(0);
+    expect(run(["retry", route.name, "complexity"]).exitCode).toBe(0);
+    await main(["history", "off", root]);
+    expect(run(["route"]).exitCode).toBe(0);
+    const report = stats(project);
+    expect(report.recent.map((r) => r.source)).toEqual(["retry", "route", "hook"]);
+    expect(report.totals).toMatchObject({ requests: 3, known_input_tokens: 150 });
+    for (const value of [
+      "private-synthetic-note",
+      "synthetic-placeholder",
+      "rounding",
+      "confidence",
+    ]) {
+      expect(readFileSync(history).includes(value)).toBe(false);
+      expect(JSON.stringify(report)).not.toContain(value);
+    }
+  });
+  function classified(root: string, args: string[], during = "") {
+    const answers =
+      args[0] === "retry"
+        ? [answer("retry", high.name)]
+        : [answer("model", route.model), answer("effort", route.effort)];
+    const script = `
+      import {rmSync} from "node:fs";
+      const {main}=await import(${JSON.stringify(join(import.meta.dir, "../src/cli.ts"))});
+      let calls=0;
+      globalThis.fetch=async()=>{
+        calls++;
+        ${during}
+        return Response.json(${JSON.stringify({ answers, usage: { input_tokens: 50 } })});
+      };
+      const result=await main(${JSON.stringify(args)});
+      if(result) console.log(JSON.stringify(result));
+      if(calls!==1) process.exit(49);
+    `;
+    const result = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+      cwd: root,
+      env: { PATH: process.env.PATH, DECISIONS_API_KEY: "synthetic-placeholder" },
+      stdin: Buffer.from(
+        args[0] === "hook"
+          ? JSON.stringify({
+              hook_event_name: "UserPromptSubmit",
+              cwd: root,
+              prompt,
+              session_id: "chat",
+            })
+          : prompt,
+      ),
+    });
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.length).toBe(0);
+    expect(result.stdout.toString()).not.toMatch(/synthetic-placeholder|rounding|private error/);
+    return JSON.parse(result.stdout.toString());
+  }
+  test("locked, corrupt and redirected history cannot block valid selections or suppress cache warnings", async () => {
+    const root = fixture();
+    const { settingsPath } = install(root, "personal");
+    const gitDir = projectPaths(root).gitDir;
+    const history = join(gitDir, "codex-router.sqlite");
+    await main(["history", "on", root]);
+    const db = new Database(history, { create: true });
+    try {
+      db.run("BEGIN IMMEDIATE");
+      const locked = classified(root, ["hook"]);
+      expect(locked.hookSpecificOutput.additionalContext).toContain(route.name);
+      expect(locked.systemMessage).toContain("history unavailable");
+    } finally {
+      db.close();
+    }
+    writeFileSync(history, "private error");
+    const damaged = classified(root, ["route"]);
+    expect(damaged.name).toBe(route.name);
+    expect(damaged.historyWarning).toContain("history unavailable");
+    const retry = classified(root, ["retry", route.name, "complexity"]);
+    expect(retry.name).toBe(high.name);
+    expect(retry.historyWarning).toContain("history unavailable");
+    rmSync(history);
+    const target = join(fixture(), "outside");
+    writeFileSync(target, "untouched");
+    symlinkSync(target, history);
+    symlinkSync(target, join(gitDir, "codex-router-followups.sqlite"));
+    writeFileSync(settingsPath, '{"history":true,"followUps":true}');
+    const both = classified(root, ["hook"]);
+    expect(both.systemMessage).toContain("history unavailable");
+    expect(both.systemMessage).toContain("cache unavailable");
+    expect(both.hookSpecificOutput.additionalContext).toContain(route.name);
+    expect(readFileSync(target, "utf8")).toBe("untouched");
+    expect(
+      classified(root, ["hook"], 'rmSync(".codex/agents/routed_sol_low.toml");').decision,
+    ).toBe("block");
+  });
+  test("disabling history during a request skips persistence for hooks, manual routes and retries", async () => {
+    for (const mode of ["team", "personal"] as const) {
+      const root = fixture();
+      install(root, mode);
+      const project = projectPaths(root);
+      for (const args of [["hook"], ["route"], ["retry", route.name, "complexity"]]) {
+        await main(["history", "on", root]);
+        const out = classified(root, args, 'await main(["history","off"]);');
+        if (args[0] === "hook")
+          expect(out.hookSpecificOutput.additionalContext).toContain(route.name);
+        else expect(out.name).toBe(args[0] === "retry" ? high.name : route.name);
+        expect(out.systemMessage ?? out.historyWarning).toBeUndefined();
+        expect(existsSync(join(project.gitDir, "codex-router.sqlite"))).toBe(false);
+      }
+    }
+  }, 15000);
+
+  test("weighted latency and cost use all selections and only reported tokens", async () => {
+    const root = fixture();
+    install(root);
+    await main(["history", "on", root]);
+    const project = projectPaths(root);
+    record(project, { ...route, inputTokens: null }, "hook");
+    expect(stats(project).totals).toMatchObject({
+      reported: 0,
+      known_input_tokens: null,
+      estimated_standard_usd: null,
+    });
+    record(project, { ...route, inputTokens: 0 }, "route");
+    expect(stats(project).totals.estimated_standard_usd).toBe(0);
+    record(project, { ...high, latencyMs: 150, inputTokens: 1234 }, "retry");
+    const report = stats(project);
+    expect(report.totals).toEqual({
+      requests: 3,
+      submissions: 1,
+      manual: 1,
+      retries: 1,
+      unknown: 0,
+      reported: 2,
+      known_input_tokens: 1234,
+      estimated_standard_usd: 0.0001234,
+      mean_ms: 80,
+    });
+    expect(report.routes).toMatchObject([
+      { worker: route.name, requests: 2, mean_ms: 45, reported: 1 },
+      { worker: high.name, requests: 1, retries: 1 },
+    ]);
+    expect(report.recent.map((r) => r.source)).toEqual(["retry", "route", "hook"]);
+    const db = new Database(join(project.gitDir, "codex-router.sqlite"));
+    db.run("UPDATE routes SET created_at=datetime('now','-2 days') WHERE id=1");
+    db.close();
+    expect(await main(["stats", root, "--days", "1", "--json"])).toMatchObject({
+      days: 1,
+      totals: { requests: 2, mean_ms: 97.5, submissions: 0 },
+      recent: report.recent.slice(0, 2),
+    });
+    for (let i = 0; i < 11; i++) record(project, { ...route, latencyMs: i }, "hook");
+    const latest = stats(project);
+    expect(latest.totals.requests).toBe(14);
+    expect(latest.recent.map((r) => r.latency_ms)).toEqual([10, 9, 8, 7, 6, 5, 4, 3, 2, 1]);
+  });
+  test("reads earlier metrics without guessing their source or changing the database", () => {
+    const project = projectPaths(fixture());
+    const path = join(project.gitDir, "codex-router.sqlite");
+    const db = new Database(path, { create: true });
+    db.run(
+      "CREATE TABLE routes(id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP, worker TEXT NOT NULL, latency_ms INTEGER NOT NULL, input_tokens INTEGER, retry INTEGER NOT NULL)",
+    );
+    db.run(
+      "INSERT INTO routes(worker,latency_ms,retry) VALUES ('routed_sol_low',1,0), ('routed_astra_high',2,1)",
+    );
+    db.close();
+    const before = readFileSync(path);
+    expect(stats(project).recent.map((r) => r.source)).toEqual(["retry", "unknown"]);
+    expect(readFileSync(path)).toEqual(before);
+    record(project, route, "hook");
+    expect(stats(project).totals).toMatchObject({
+      requests: 3,
+      submissions: 1,
+      unknown: 1,
+      retries: 1,
+    });
+    const bad = new Database(path);
+    bad.run("UPDATE routes SET worker='private data'");
+    bad.close();
+    expect(() => stats(project)).toThrow("Cannot read routing history");
+  });
+  test("piped results stay JSON, terminal reports respect NO_COLOR and invalid arguments fail", async () => {
+    const cwd = fixture();
+    install(cwd);
+    const run = (...args: string[]) => Bun.spawnSync([...cli, ...args], { cwd });
+    expect(JSON.parse(run("stats").stdout.toString()).history).toBe("off");
+    expect(JSON.parse(run("history", "on").stdout.toString()).changed).toBe(true);
+    record(projectPaths(cwd), high, "hook");
+    const piped = JSON.parse(run("stats", "--days", "7").stdout.toString());
+    expect(piped.totals.requests).toBe(1);
+    for (const args of [
+      ["stats", "--days"],
+      ["stats", "--days", "0"],
+      ["stats", "--days", "1.5"],
+      ["stats", "--days", "1", "--days", "2"],
+      ["stats", "--json", "--json"],
+      ["stats", "--live"],
+      ["history", "yes"],
+      ["history", "off", cwd, "extra"],
+    ])
+      await expect(main(args)).rejects.toThrow("Usage");
+    for (const json of [true, false]) {
+      let output = "";
+      const proc = Bun.spawn([...cli, "stats", ...(json ? ["--json"] : [])], {
+        cwd,
+        env: { PATH: process.env.PATH, NO_COLOR: "1", TERM: "xterm" },
+        terminal: {
+          cols: 80,
+          data(_, b) {
+            output += Buffer.from(b).toString();
+          },
+        },
+      });
+      try {
+        expect(await proc.exited).toBe(0);
+        expect(output).toBe(Bun.stripANSI(output));
+        if (json) expect(JSON.parse(output).totals).toEqual(piped.totals);
+        else
+          for (const label of [
+            "Astra High",
+            "$0.0000110",
+            "45 ms",
+            "1 of 1",
+            "Recent selections",
+            "Check execution in Codex",
+          ])
+            expect(output).toContain(label);
+      } finally {
+        proc.terminal?.close();
+      }
+    }
+  });
+});
+
+describe("Git installation modes", () => {
+  const ignore = ".codex/.gitignore";
+  function git(root: string, ...args: string[]) {
+    const result = Bun.spawnSync(
+      [
+        "git",
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "core.hooksPath=/dev/null",
+        ...args,
+      ],
+      { cwd: root },
+    );
+    if (result.exitCode) throw Error(result.stderr.toString());
+    return result.stdout.toString();
+  }
+  const changes = (root: string) => git(root, "status", "--porcelain", "--untracked-files=all");
+
+  test("personal settings survive a branch that tracks team settings and never read its notes", async () => {
+    const root = fixture();
+    git(root, "commit", "--allow-empty", "-qm", "base");
+    const start = git(root, "branch", "--show-current").trim();
+    git(root, "switch", "-qc", "with-settings");
+    const team = join(root, ".codex/router.json");
+    mkdirSync(dirname(team));
+    writeFileSync(team, '{"context":"team note","history":true}');
+    git(root, "add", "-f", ".codex/router.json");
+    git(root, "commit", "-qm", "team settings");
+    git(root, "switch", "-q", start);
+    const { settingsPath } = install(root, "personal");
+    expect(statSync(settingsPath).mode & 0o777).toBe(0o600);
+    const note = '{"context":"synthetic private note"}';
+    writeFileSync(settingsPath, note);
+    git(root, "switch", "-q", "with-settings");
+    expect(status(root)).toMatchObject({ settingsPath, history: false });
+    expect(routingConfig(projectPaths(root), root).context).toBe("synthetic private note");
+    const teamBefore = readFileSync(team);
+    await main(["history", "on", root]);
+    expect(readFileSync(team)).toEqual(teamBefore);
+    expect(changes(root)).toBe("");
+    git(root, "switch", "-q", start);
+    expect(existsSync(team)).toBe(false);
+    expect(status(root)).toMatchObject({ history: true });
+    expect(routingConfig(projectPaths(root), root).context).toBe("synthetic private note");
+    remove(root);
+    expect(existsSync(join(root, ignore))).toBe(false);
+    expect(readFileSync(settingsPath, "utf8")).toContain("synthetic private note");
+    expect(() => install(root, "personal")).toThrow("would be overwritten");
+  });
+
+  test("an interrupted history edit leaves no stageable copy of settings", () => {
+    for (const mode of ["personal", "team"] as const) {
+      const root = fixture();
+      const { settingsPath } = install(root, mode);
+      const note = '{"context":"synthetic note","history":false}';
+      writeFileSync(settingsPath, note);
+      const before = changes(root);
+      const script = `
+        import {mock} from "bun:test";
+        import fs from "node:fs";
+        const rename=fs.renameSync;
+        mock.module("node:fs",()=>({...fs,renameSync:(from,to)=>{
+          if(to===${JSON.stringify(settingsPath)})process.exit(44);
+          return rename(from,to);
+        }}));
+        const {main}=await import(${JSON.stringify(join(import.meta.dir, "../src/cli.ts"))});
+        await main(["history","on"]);
+      `;
+      const stopped = Bun.spawnSync([process.execPath, "--no-env-file", "-e", script], {
+        cwd: root,
+      });
+      expect(stopped.exitCode).toBe(44);
+      expect(readFileSync(settingsPath, "utf8")).toBe(note);
+      expect(changes(root)).toBe(before);
+      expect(git(root, "add", "--dry-run", "-A")).not.toContain(".tmp-");
+      const gitDir = projectPaths(root).gitDir;
+      const leftovers = readdirSync(gitDir).filter((name) => name.includes(".tmp-"));
+      expect(leftovers).toHaveLength(1);
+      expect(readFileSync(join(gitDir, leftovers[0]!), "utf8")).toContain("synthetic note");
+    }
+  });
+
+  test("private settings reject redirects, conflicts and metadata visible inside the checkout", async () => {
+    const root = fixture();
+    const settingsPath = join(projectPaths(root).gitDir, "codex-router-settings.json");
+    const other = join(fixture(), "other.json");
+    writeFileSync(other, "{}");
+    symlinkSync(other, settingsPath);
+    expect(() => install(root, "personal")).toThrow("symbolic link");
+    rmSync(settingsPath);
+    install(root, "personal");
+    rmSync(settingsPath);
+    symlinkSync(other, settingsPath);
+    expect(() => status(root)).toThrow("symbolic link");
+    await expect(main(["history", "on", root])).rejects.toThrow("symbolic link");
+    expect(() => remove(root)).toThrow("symbolic link");
+    expect((await hook(event(root), async () => route)).decision).toBe("block");
+    expect(readFileSync(other, "utf8")).toBe("{}");
+    const checkout = join(fixture(), "nested");
+    mkdirSync(checkout);
+    git(checkout, "init", "-q", "--separate-git-dir", join(checkout, "metadata"), ".");
+    expect(() => install(checkout, "personal")).toThrow("inside the working tree");
+    expect(existsSync(join(checkout, ".codex"))).toBe(false);
+  });
+
+  test("linked worktrees isolate settings, metrics, hints and credential accounts", async () => {
+    const root = fixture();
+    git(root, "commit", "--allow-empty", "-qm", "initial");
+    const linked = join(fixture(), "linked");
+    git(root, "worktree", "add", "-q", "--detach", linked);
+    const a = projectPaths(root),
+      b = projectPaths(linked);
+    const first = install(root, "personal"),
+      second = install(linked, "personal");
+    expect(dirname(first.settingsPath)).toBe(a.gitDir);
+    expect(dirname(second.settingsPath)).toBe(b.gitDir);
+    expect(a.gitDir).not.toBe(b.gitDir);
+    writeFileSync(second.settingsPath, '{"history":true,"context":"worktree","followUps":true}');
+    expect(status(root)).toMatchObject({
+      history: false,
+      contextConfigured: false,
+      followUps: false,
+    });
+    expect(status(linked)).toMatchObject({
+      history: true,
+      contextConfigured: true,
+      followUps: true,
+    });
+    record(b, route, "hook");
+    expect(stats(a).totals.requests).toBe(0);
+    expect(stats(b).totals.requests).toBe(1);
+    const aCache = openFollowUps(a, "chat", "1", ""),
+      bCache = openFollowUps(b, "chat", "2", "");
+    try {
+      aCache.save(route.name);
+      expect(bCache.read()).toBeUndefined();
+    } finally {
+      aCache.close();
+      bCache.close();
+    }
+    const accounts: string[] = [];
+    const store = {
+      async get(name: string) {
+        if (name === "router") return "synthetic-default";
+        accounts.push(name);
+        return null;
+      },
+    };
+    for (const dir of [root, linked])
+      expect(await credential(dir, store, "")).toBe("synthetic-default");
+    expect(new Set(accounts).size).toBe(2);
+    remove(root);
+    expect(existsSync(first.settingsPath)).toBe(false);
+    expect(status(linked)).toMatchObject({ installed: true, history: true });
+    expect(changes(root) + changes(linked)).toBe("");
+  });
+
+  test("personal routing preserves tracked instructions, staged edits and unrelated files", async () => {
+    const root = fixture();
+    const agents = join(root, "AGENTS.md");
+    const cfg = join(root, ".codex/config.toml");
+    mkdirSync(dirname(cfg));
+    writeFileSync(agents, "# Team\n");
+    writeFileSync(cfg, "project_doc_max_bytes = 40\n");
+    writeFileSync(join(root, ".gitignore"), "/build/\n");
+    git(root, "add", "-A");
+    git(root, "commit", "-qm", "team files");
+    writeFileSync(agents, "# Staged\n");
+    git(root, "add", "AGENTS.md");
+    writeFileSync(agents, "# Pending edit\n");
+    writeFileSync(cfg, "project_doc_max_bytes = 50\n");
+    const before = snapshot(root);
+    const initial = changes(root);
+    const exclude = join(root, ".git/info/exclude");
+    const original = readFileSync(exclude);
+    const preview = await main(["init", "--dry-run", "--personal", root]);
+    expect(preview).toMatchObject({ canInstall: true, mode: "personal" });
+    expect(snapshot(root)).toEqual(before);
+    expect(await main(["init", "--personal", root])).toMatchObject({
+      mode: "personal",
+      workers: 10,
+    });
+    expect(status(root)).toMatchObject({ mode: "personal", installed: true });
+    expect(changes(root)).toBe(initial);
+    expect(git(root, "show", ":AGENTS.md")).toBe("# Staged\n");
+    expect(readFileSync(agents, "utf8")).toBe("# Pending edit\n");
+    expect(readFileSync(join(root, ignore), "utf8")).not.toContain("/config.toml");
+    writeFileSync(join(root, ".codex/agents/extra.toml"), 'name = "extra"');
+    expect(changes(root)).toContain("?? .codex/agents/extra.toml");
+    rmSync(join(root, ".codex/agents/extra.toml"));
+    remove(root);
+    expect(snapshot(root)).toEqual(before);
+    expect(changes(root)).toBe(initial);
+    expect(readFileSync(exclude)).toEqual(original);
+  });
+
+  test("the hook delivers personal instructions locally and normal staging skips every managed file", async () => {
+    const root = fixture();
+    const { settingsPath } = install(root, "personal");
+    expect(existsSync(join(root, "AGENTS.md"))).toBe(false);
+    writeFileSync(settingsPath, JSON.stringify({ context: "Synthetic note" }));
+    git(root, "add", "-A");
+    expect(git(root, "ls-files")).toBe("");
+    const result = await hook(event(root), async (_, text, cfg) => {
+      expect(JSON.parse(buildRequest(text, cfg).input)).toEqual({
+        project: "Synthetic note",
+        task: prompt,
+      });
+      return route;
+    });
+    expect(result.hookSpecificOutput?.additionalContext).toContain('fork_turns to "none"');
+    expect(result.hookSpecificOutput?.additionalContext).toContain(route.name);
+    expect(JSON.stringify(result)).not.toContain("Synthetic note");
+    expect(remove(root)).toMatchObject({ retainedEditedSettings: true, mode: "personal" });
+    expect(status(root).installed).toBe(false);
+    expect(changes(root)).toBe("");
+    expect(readFileSync(settingsPath, "utf8")).toContain("Synthetic note");
+    writeFileSync(join(root, hookName), "{}");
+    expect(changes(root)).toContain("?? " + hookName);
+    rmSync(join(root, hookName));
+    rmSync(settingsPath);
+    install(root, "personal");
+    remove(root);
+    expect(snapshot(root)).toEqual([]);
+  });
+
+  test("rolls back all personal files if Git cannot confirm the final exclusions", () => {
+    const root = fixture();
+    const bin = join(root, "tools");
+    mkdirSync(bin);
+    writeFileSync(join(root, "AGENTS.md"), "# Existing instructions");
+    writeFileSync(
+      join(bin, "git"),
+      `#!/bin/sh
+if [ "$1" = check-ignore ]; then exit 1; fi
+exec /usr/bin/git "$@"
+`,
+      { mode: 0o755 },
+    );
+    const before = snapshot(root);
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "--no-env-file",
+        join(import.meta.dir, "../src/cli.ts"),
+        "init",
+        "--personal",
+      ],
+      { cwd: root, env: { PATH: `${bin}:/usr/bin:/bin` } },
+    );
+    expect(result.exitCode).toBe(1);
+    expect(result.stderr.toString()).toContain("requires Git to ignore");
+    expect(snapshot(root)).toEqual(before);
+    expect(existsSync(join(root, ".git/codex-router-settings.json"))).toBe(false);
+  });
+
+  test("linked worktrees keep independent personal installations and exclusions", () => {
+    const root = fixture();
+    git(root, "commit", "--allow-empty", "-qm", "initial");
+    const other = join(fixture(), "linked");
+    git(root, "worktree", "add", "-q", "--detach", other);
+    const before = snapshot(other);
+    install(other, "personal");
+    expect(changes(other)).toBe("");
+    expect(status(other)).toMatchObject({ mode: "personal" });
+    mkdirSync(join(root, ".codex"));
+    writeFileSync(join(root, hookName), "{}");
+    expect(changes(root)).toContain("?? " + hookName);
+    remove(other);
+    expect(snapshot(other)).toEqual(before);
+    expect(existsSync(join(other, ignore))).toBe(false);
+  });
+
+  test("personal preflight refuses tracked deletions, conflicting rules and redirected files", async () => {
+    const root = fixture();
+    mkdirSync(join(root, ".codex/agents"), { recursive: true });
+    const path = join(root, hookName);
+    writeFileSync(path, "{}");
+    git(root, "add", "-f", hookName);
+    git(root, "commit", "-qm", "team hook");
+    rmSync(path);
+    await expect(main(["init", "--personal", "--dry-run", root])).rejects.toThrow("tracked");
+    git(root, "add", "-u");
+    expect(() => install(root, "personal")).toThrow("tracked");
+    git(root, "commit", "-qm", "remove hook");
+    const rules = join(root, ignore);
+    writeFileSync(rules, "/other\n");
+    expect(() => install(root, "personal")).toThrow(".gitignore");
+    expect(readFileSync(rules, "utf8")).toBe("/other\n");
+    rmSync(rules);
+    symlinkSync("missing", rules);
+    expect(() => install(root, "personal")).toThrow("symbolic link");
+    rmSync(rules);
+    writeFileSync(join(root, ".codex/agents/.gitignore"), "!routed_sol_low.toml\n");
+    const before = snapshot(root);
+    await expect(main(["init", "--personal", "--dry-run", root])).rejects.toThrow("expose");
+    expect(() => install(root, "personal")).toThrow("expose");
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  test("detects forced staging and edited exclusions before removal or routing", async () => {
+    const root = fixture();
+    install(root, "personal");
+    git(root, "add", "-f", hookName);
+    expect(() => status(root)).toThrow("tracked");
+    expect(() => remove(root)).toThrow("tracked");
+    git(root, "rm", "-q", "--cached", hookName);
+    const rules = join(root, ignore);
+    const original = readFileSync(rules);
+    writeFileSync(rules, "# my edit\n");
+    const before = snapshot(root);
+    let called = false;
+    const result = await hook(event(root), async () => {
+      called = true;
+      return route;
+    });
+    expect(called).toBe(false);
+    expect(result.decision).toBe("block");
+    expect(() => status(root)).toThrow(".gitignore");
+    expect(() => remove(root)).toThrow(".gitignore");
+    expect(snapshot(root)).toEqual(before);
+    writeFileSync(rules, original);
+    remove(root);
+    expect(snapshot(root)).toEqual([]);
+  });
+
+  test("team mode reports ignored files and invalid mode flags never write", async () => {
+    const root = fixture();
+    for (const flags of [
+      ["--team", "--personal"],
+      ["--personal", "--personal"],
+      ["--dry-run", "--dry-run"],
+      ["--other"],
+    ])
+      await expect(main(["init", ...flags, root])).rejects.toThrow("Usage");
+    expect(snapshot(root)).toEqual([]);
+    writeFileSync(join(root, ".gitignore"), "/.codex/hooks.json\n");
+    const expected = { mode: "team", ignoredTeamFiles: [hookName] };
+    await expect(main(["init", "--team", "--dry-run", root])).resolves.toMatchObject(expected);
+    expect(install(root)).toMatchObject(expected);
+    expect(status(root)).toMatchObject(expected);
+    expect(changes(root)).toContain("?? AGENTS.md");
+    expect(changes(root)).toContain("?? " + manifestName);
+    remove(root);
+    expect(readFileSync(join(root, ".gitignore"), "utf8")).toBe("/.codex/hooks.json\n");
+  });
+});
+
+describe("offline doctor", () => {
+  function environment() {
+    const home = fixture();
+    const bin = join(home, ".local/bin");
+    mkdirSync(bin, { recursive: true });
+    const shortcut = join(bin, "codex-router");
+    symlinkSync(process.execPath, shortcut);
+    symlinkSync(process.execPath, join(bin, "codex"));
+    let reads = 0;
+    const options = {
+      home,
+      codexHome: "",
+      path: `${bin}:/usr/bin:/bin`,
+      lookup: (root: string) => {
+        reads++;
+        return credentialSource(root, undefined, "fake-credential");
+      },
+    };
+    return { options, shortcut, bin, reads: () => reads };
+  }
+  test("checks both modes from a nested directory without opening databases or exposing notes", async () => {
+    for (const mode of ["personal", "team"] as const) {
+      const { options, reads } = environment();
+      const root = fixture();
+      const { settingsPath } = install(root, mode);
+      const nested = join(root, "sub");
+      mkdirSync(nested);
+      writeFileSync(
+        settingsPath,
+        JSON.stringify({
+          history: true,
+          followUps: true,
+          context: "sensitive note",
+          directoryContexts: { sub: "private subdirectory" },
+        }),
+      );
+      const before = snapshot(root);
+      const metadata = readdirSync(join(root, ".git"));
+      const report = await doctor(nested, options);
+      expect(report).toMatchObject({
+        ok: true,
+        root: realpathSync(root),
+        mode,
+        version,
+        credentialSource: "DECISIONS_API_KEY",
+      });
+      expect(report.checks.every((check) => check.status === "pass")).toBe(true);
+      expect(report.checks.map((check) => check.id)).toContain("storage");
+      expect(reads()).toBe(1);
+      expect(JSON.stringify(report)).not.toMatch(
+        /sensitive note|private subdirectory|fake-credential/,
+      );
+      expect(snapshot(root)).toEqual(before);
+      expect(readdirSync(join(root, ".git"))).toEqual(metadata);
+    }
+  });
+  test("uninstalled, incomplete and non-Git targets never touch credentials", async () => {
+    const { options, reads } = environment();
+    const root = fixture();
+    const outside = fixture();
+    rmSync(join(outside, ".git"), { recursive: true });
+    for (const target of [outside, join(root, "missing"), root]) {
+      const report = await doctor(target, options);
+      expect(report.ok).toBe(false);
+      expect(report.checks.at(-1)).toMatchObject({ id: "credentials", status: "skip" });
+    }
+    install(root);
+    const file = join(root, manifestName);
+    for (const raw of ["invalid private data", null]) {
+      if (raw === null) rmSync(file);
+      else writeFileSync(file, raw);
+      const report = await doctor(root, options);
+      expect(report.checks).toContainEqual(
+        expect.objectContaining({ id: "installation", status: "fail" }),
+      );
+      expect(JSON.stringify(report)).not.toContain("private data");
+    }
+    expect(reads()).toBe(0);
+  });
+  test("reports simultaneous project failures and skips secrets without repairing anything", async () => {
+    const { options, reads } = environment();
+    const root = fixture();
+    mkdirSync(join(root, ".codex"));
+    writeFileSync(join(root, ".codex/config.toml"), "# user settings\n");
+    install(root);
+    writeFileSync(join(root, ".codex/config.toml"), "[features]\nmulti_agent = false\n");
+    writeFileSync(join(root, ".codex/router.json"), '{"context":"private","timeoutMs":-1}');
+    writeFileSync(join(root, "AGENTS.md"), "private instructions");
+    writeFileSync(join(root, hookName), "private hook");
+    rmSync(join(root, workerName));
+    const before = snapshot(root);
+    const result = await doctor(root, options);
+    const failures = result.checks.filter((check) => check.status === "fail");
+    expect(failures.map((check) => check.id)).toEqual([
+      "settings",
+      "instructions",
+      "config",
+      "hook",
+      "workers",
+    ]);
+    expect(failures.every((check) => Boolean(check.fix))).toBe(true);
+    expect(JSON.stringify(result)).toContain("features.multi_agent");
+    expect(JSON.stringify(result)).not.toContain("private hook");
+    expect(JSON.stringify(result)).not.toContain("private instructions");
+    expect(reads()).toBe(0);
+    expect(snapshot(root)).toEqual(before);
+  });
+  test("detects Git exposure, unsafe metadata, broken shortcuts and absent tools", async () => {
+    const { options, shortcut, reads, bin } = environment();
+    const root = fixture();
+    const { settingsPath } = install(root, "personal");
+    writeFileSync(settingsPath, '{"history":true}');
+    const file = join(root, ".git/codex-router.sqlite");
+    symlinkSync("missing", file);
+    expect(Bun.spawnSync(["git", "add", "-f", hookName], { cwd: root }).exitCode).toBe(0);
+    rmSync(shortcut);
+    const report = await doctor(root, options);
+    expect(report.checks.filter((c) => c.status === "fail").map((c) => c.id)).toEqual([
+      "cli",
+      "visibility",
+      "storage",
+    ]);
+    expect(readlinkSync(file)).toBe("missing");
+    const noGit = await doctor(root, { ...options, path: bin });
+    expect(JSON.stringify(noGit)).toContain("Git is missing");
+    expect(reads()).toBe(0);
+  });
+  test("warnings identify PATH conflicts, custom coordinators and ignored team files", async () => {
+    const { options, bin } = environment();
+    const root = fixture();
+    mkdirSync(join(root, ".codex"));
+    writeFileSync(join(root, ".codex/config.toml"), 'model = "custom"');
+    writeFileSync(join(root, ".gitignore"), "/.codex/hooks.json\n");
+    install(root);
+    const { ok, checks } = await doctor(root, { ...options, path: "/usr/bin:/bin" });
+    expect(ok).toBe(true);
+    expect(checks.filter((c) => c.status === "warn").map((c) => c.id)).toEqual([
+      "path",
+      "codex",
+      "coordinator",
+      "ignored",
+    ]);
+    symlinkSync("/bin/sh", join(root, "codex-router"));
+    const shadowed = await doctor(root, { ...options, path: `${root}:${bin}:/usr/bin:/bin` });
+    expect(JSON.stringify(shadowed)).toContain("comes first");
+  });
+  test("warns about disabled or unreadable user settings without exposing or editing them", async () => {
+    const { options } = environment();
+    const root = fixture();
+    install(root);
+    const dir = join(options.home, ".codex");
+    mkdirSync(dir);
+    const config = join(dir, "config.toml");
+    const raw =
+      'model = "private-model"\n[features]\nhooks = false\nmulti_agent = false\n[agents]\nenabled = false\n';
+    writeFileSync(config, raw);
+    const report = await doctor(root, options);
+    expect(report.ok).toBe(true);
+    expect(report.checks.find((c) => c.id === "userConfig")).toMatchObject({
+      status: "warn",
+      message: expect.stringContaining("features.hooks, features.multi_agent, agents.enabled"),
+    });
+    expect(JSON.stringify(report)).not.toContain("private-model");
+    expect(readFileSync(config, "utf8")).toBe(raw);
+    const codexHome = fixture();
+    const custom = join(codexHome, "config.toml");
+    writeFileSync(custom, "private-invalid-data");
+    const invalid = await doctor(root, { ...options, codexHome });
+    expect(JSON.stringify(invalid)).not.toContain("private-invalid-data");
+    expect(JSON.stringify(invalid)).toContain("Could not check Codex user settings");
+    rmSync(custom);
+    symlinkSync(config, custom);
+    expect(JSON.stringify(await doctor(root, { ...options, codexHome }))).toContain(
+      "Could not check Codex user settings",
+    );
+    rmSync(custom);
+    expect(
+      (await doctor(root, { ...options, codexHome })).checks.every((c) => c.status === "pass"),
+    ).toBe(true);
+  });
+  test("reports only the winning credential source and never falls back from an invalid key", async () => {
+    const { options } = environment();
+    const root = fixture();
+    install(root);
+    const seen: string[] = [];
+    let projectKey: string | null = "private-project-key";
+    let shared: string | null = "private-default-key";
+    const store = {
+      async get(name: string) {
+        seen.push(name);
+        if (projectKey === "locked") throw Error("private Keychain error");
+        return name === "router" ? shared : projectKey;
+      },
+    };
+    const run = (env = "") =>
+      doctor(root, { ...options, lookup: (dir) => credentialSource(dir, store, env) });
+    const override = await run("private-env");
+    expect(override.credentialSource).toBe("DECISIONS_API_KEY");
+    expect(JSON.stringify(override)).not.toContain("private-env");
+    expect((await run("invalid key")).ok).toBe(false);
+    expect(seen).toHaveLength(0);
+    const local = await run();
+    expect(local.credentialSource).toBe("project");
+    expect(JSON.stringify(local)).not.toContain("private-project-key");
+    for (projectKey of ["invalid key", "locked"]) {
+      const result = await run();
+      expect(result.ok).toBe(false);
+      expect(result.credentialSource).toBeNull();
+      expect(JSON.stringify(result)).not.toMatch(/invalid key|private Keychain error/);
+    }
+    expect(seen).not.toContain("router");
+    projectKey = null;
+    const report = await run();
+    expect(report.credentialSource).toBe("shared");
+    expect(JSON.stringify(report)).not.toContain("private-default-key");
+    shared = null;
+    expect((await run()).checks.at(-1)).toMatchObject({ id: "credentials", status: "fail" });
+  });
+  test("CLI returns structured reports with nonzero exit on failure, even when piped", async () => {
+    const root = fixture();
+    const { options } = environment();
+    const run = (...args: string[]) =>
+      Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          join(import.meta.dir, "../src/cli.ts"),
+          "doctor",
+          ...args,
+        ],
+        {
+          cwd: root,
+          env: { HOME: options.home, PATH: options.path, DECISIONS_API_KEY: "fake-key" },
+        },
+      );
+    const failed = run();
+    expect(failed.exitCode).toBe(1);
+    expect(JSON.parse(failed.stdout.toString()).ok).toBe(false);
+    expect(failed.stderr.length).toBe(0);
+    install(root);
+    const passed = run("--json", root);
+    expect(passed.exitCode).toBe(0);
+    expect(JSON.parse(passed.stdout.toString()).ok).toBe(true);
+    expect(passed.stdout.toString()).not.toContain("fake-key");
+    await expect(main(["doctor", "--live"])).rejects.toThrow("Usage");
+    await expect(main(["doctor", "--json", "--json"])).rejects.toThrow("Usage");
+    await expect(main(["doctor", root, root])).rejects.toThrow("Usage");
+  });
+});
 
 describe("installation safeguards", () => {
   test("dry run performs the same conflict checks without writing anything", async () => {
@@ -1140,12 +2107,12 @@ describe("project context", () => {
     writeFileSync(join(root, ".codex/router.json"), JSON.stringify(settings));
     const nested = join(root, "apps/payments/ui");
     const expected = "Shared invariants.\nPreserve decimal precision.";
-    expect(routingConfig(root, root).context).toBe("Shared invariants.");
-    expect(routingConfig(root, nested).context).toBe(expected);
-    expect(routingConfig(root, join(root, "apps/payments-old")).context).toBe(
+    expect(routingConfig(projectPaths(root), root).context).toBe("Shared invariants.");
+    expect(routingConfig(projectPaths(root), nested).context).toBe(expected);
+    expect(routingConfig(projectPaths(root), join(root, "apps/payments-old")).context).toBe(
       "Shared invariants.\nShared UI patterns.",
     );
-    expect(routingConfig(root, join(root, "apps/payments")).context).toBe(expected);
+    expect(routingConfig(projectPaths(root), join(root, "apps/payments")).context).toBe(expected);
     const metadata = status(root);
     expect(metadata).toMatchObject({ directoryContexts: 3, followUps: false });
     expect(JSON.stringify(metadata)).not.toContain("precision");
@@ -1262,7 +2229,7 @@ describe("follow-ups", () => {
   test("does not create session state by default or without an identifier", async () => {
     const root = fixture();
     install(root);
-    expect(configuration(root).followUps).toBe(false);
+    expect(configuration(projectPaths(root), "team").followUps).toBe(false);
     await hook(submit(root, "continue", session), async () => initial);
     expect(existsSync(cachePath(root))).toBe(false);
     writeFileSync(join(root, ".codex/router.json"), JSON.stringify({ followUps: true }));
@@ -1813,12 +2780,24 @@ describe("credential setup", () => {
     );
   });
 
-  test("failed verification does not leak or overwrite either key", async () => {
-    const s = scenario("synthetic-old", "no", "synthetic-new", "verify");
-    await expect(
-      configure({ ...s.options, send: async () => new Response("synthetic-new", { status: 401 }) }),
-    ).rejects.toThrow(/^Decisions HTTP 401\. Check the project key, credits and request limits\.$/);
-    expect(s.writes).toHaveLength(0);
+  test("verification errors explain access and billing without leaking or replacing a key", async () => {
+    for (const [status, hint] of [
+      [401, "key is valid"],
+      [403, "POST /v1/decisions"],
+      [429, "monthly spend limits"],
+    ] as const) {
+      const s = scenario("synthetic-old", "no", "synthetic-new", "verify");
+      const error = await configure({
+        ...s.options,
+        send: async () => new Response("synthetic-new", { status }),
+      }).catch((err: unknown) => err);
+      expect(error).toBeInstanceOf(RouterError);
+      expect(String(error)).toContain(`Decisions HTTP ${status}`);
+      expect(String(error)).toContain(hint);
+      expect(String(error)).not.toContain("synthetic-");
+      expect(s.writes).toHaveLength(0);
+      expect(s.keys.get("router")).toBe("synthetic-old");
+    }
   });
 
   test("Keychain errors stay private and a concurrent change prevents replacement", async () => {
@@ -1919,15 +2898,21 @@ describe("interactive setup", () => {
       firstRun = false,
       sharedOnly = false,
       noColor = false,
+      inputTokens,
     }: {
       root?: string;
       firstRun?: boolean;
       sharedOnly?: boolean;
       noColor?: boolean;
+      inputTokens?: number;
     },
     ...inputs: (string | [waitFor: string, input: string])[]
   ) {
     const module = JSON.stringify(join(import.meta.dir, "../src/credentials.ts"));
+    const response = {
+      answers: [answer("model", route.model), answer("effort", route.effort)],
+      usage: inputTokens === undefined ? undefined : { input_tokens: inputTokens },
+    };
     const script = `
       import { setup } from ${module};
       try {
@@ -1940,7 +2925,7 @@ describe("interactive setup", () => {
           },
           send: async () => {
             console.log("test-sent");
-            return Response.json({answers: ${JSON.stringify([answer("model", route.model), answer("effort", route.effort)])}});
+            return Response.json(${JSON.stringify(response)});
           }
         });
       } catch (e) { console.log(e.message); }
@@ -1985,6 +2970,14 @@ describe("interactive setup", () => {
     expect(output).toContain("No Git project");
     expect(output).toContain("default API key");
     expect(output).toContain("https://platform.openai.com/api-keys");
+    expect(output).toContain("Restricted → Model capabilities → Decisions → Request");
+    expect(output).toContain("POST /v1/decisions");
+    expect(output).toContain("Leave other permissions at None");
+    expect(output).toContain("Monthly spend limit → Set hard limit");
+    expect(output).toContain(
+      "https://platform.openai.com/settings/organization/billing/credit-grants",
+    );
+    expect(output).not.toContain("test-sent");
     expect(output).toContain("Paste your OpenAI API key");
     expect(output).toContain("To enable routing, run codex-router setup");
     expect(output).not.toContain("Shared key only");
@@ -1997,11 +2990,24 @@ describe("interactive setup", () => {
     expect(output).toContain("› Keep default key");
     expect(output).toContain("› Skip test");
     expect(output).not.toContain("No Git project");
-    expect(output).not.toContain("https://platform.openai.com");
+    expect(output).not.toContain("https://platform.openai.com/api-keys");
+    expect(output).toContain("billing/credit-grants");
+    expect(output).toContain("$0.10");
     expect(output).not.toContain("write-ok");
   });
   const down = "\x1b[B",
     up = "\x1b[A";
+  test("replacement shows key guidance and estimates the single verified request from input tokens", async () => {
+    const raw = await terminalSetup({ inputTokens: 812 }, "n\r", "synthetic-input\r", "verify\r");
+    const output = Bun.stripANSI(raw);
+    expect(output).toContain("https://platform.openai.com/api-keys");
+    expect(output).toContain("Decisions → Request");
+    expect(output).toContain("812 input tokens");
+    expect(output).toContain("Estimated test cost · $0.0000812");
+    expect(output).toContain("https://platform.openai.com/usage");
+    expect(output).not.toContain("synthetic-input");
+    expect(output.match(/test-sent/g)).toHaveLength(1);
+  });
   test("shows valid input as it is typed, edited and cleared", async () => {
     const raw = await terminalSetup(
       { noColor: true },
@@ -2056,6 +3062,7 @@ describe("interactive setup", () => {
       const output = await terminalSetup({}, "\r", input);
       expect(output.match(/test-sent/g)).toHaveLength(1);
       expect(output).toContain("Key verified");
+      expect(output).not.toContain("Estimated test cost");
     }
     const cancelled = await terminalSetup({}, "\r", down, "\x03");
     expect(cancelled).toContain("Cancelled.");
@@ -2095,9 +3102,15 @@ describe("interactive setup", () => {
     const enabled = await terminalSetup({ root }, "yes\r", "\r", down + "\r");
     expect(enabled).toContain("This project will use the default API key.");
     expect(enabled).toContain("enable routing in this project");
+    expect(enabled).toContain("Personal · This checkout only");
+    expect(status(root)).toMatchObject({ mode: "personal" });
     expect(existsSync(join(root, ".codex/router-install.json"))).toBe(true);
     const again = await terminalSetup({ root }, "\r", "\r");
     expect(again).not.toContain("enable routing in this project");
+    remove(root);
+    await terminalSetup({ root }, "\r", "\r", "t\r");
+    expect(status(root)).toMatchObject({ mode: "team" });
+    expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain("codex-router:start");
     remove(root);
   });
   test("masks the key and restores normal terminal mode after replacement", async () => {
@@ -2259,5 +3272,138 @@ describe("global CLI installation", () => {
     expect(run([]).exitCode).toBe(1);
     expect(existsSync(bin)).toBe(false);
     expect(readdirSync(dirname(target))).toEqual([]);
+  });
+});
+
+describe("precompiled macOS installer", () => {
+  function release(output = version) {
+    const home = realpathSync(fixture());
+    const bin = join(home, ".local/bin");
+    const executable = join(bin, "codex-router");
+    const shellConfig = join(home, ".zshrc");
+    writeFileSync(shellConfig, "# keep\n");
+    const payload = (arch: string) =>
+      Bun.gzipSync(Buffer.from(`#!/bin/sh\necho "${arch}" > "$HOME/ran"\necho "${output}"\n`));
+    const checksum = (data: Uint8Array) =>
+      new Bun.CryptoHasher("sha256").update(data).digest("hex");
+    const arm = payload("arm64");
+    const intel = payload("x64");
+    const archive = join(home, "codex-router-darwin-arm64.gz");
+    writeFileSync(archive, arm);
+    writeFileSync(join(home, "codex-router-darwin-x64.gz"), intel);
+    const script = readFileSync(join(import.meta.dir, "../scripts/install-macos.sh"), "utf8")
+      .replaceAll("@VERSION@", version)
+      .replaceAll("@ARM64@", checksum(arm))
+      .replaceAll("@X64@", checksum(intel));
+    writeFileSync(join(home, "install.sh"), script);
+
+    // Stub platform detection and transport. Use the same zsh invocation and
+    // system checksum and decompression tools as the one-line command.
+    const stubs = `
+      uname() { if [[ "$1" == -s ]]; then echo "$OS"; else echo "$CPU"; fi }
+      sysctl() { echo "$TRANSLATED" }
+      curl() {
+        print -r -- "$argv[-1]" > "$HOME/request"
+        [[ "$DOWNLOAD" == ok ]] || return 1
+        cp "$HOME/$(basename "$argv[-1]")" "$argv[-2]"
+      }
+    `;
+    const run = (options: Record<string, string> = {}, local = false) =>
+      Bun.spawnSync(
+        local
+          ? ["/bin/zsh", "-f", "install.sh", "--local"]
+          : ["/bin/zsh", "-f", "-c", stubs + script],
+        {
+          cwd: home,
+          env: {
+            HOME: home,
+            PATH: `${bin}:/usr/bin:/bin`,
+            OS: "Darwin",
+            CPU: "arm64",
+            TRANSLATED: "0",
+            DOWNLOAD: "ok",
+            ...options,
+          },
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+    return { home, bin, executable, shellConfig, archive, run };
+  }
+
+  test("selects the native release, including Apple Silicon under Rosetta", () => {
+    for (const [CPU, TRANSLATED, arch] of [
+      ["arm64", "0", "arm64"],
+      ["x86_64", "0", "x64"],
+      ["x86_64", "1", "arm64"],
+    ] as const) {
+      const { home, bin, executable, shellConfig, run } = release();
+      const result = run({ CPU, TRANSLATED });
+      expect(result.stderr.toString()).toBe("");
+      expect(result.exitCode).toBe(0);
+      expect(readFileSync(join(home, "request"), "utf8").trim()).toBe(
+        `https://github.com/zpresende/codex-router/releases/download/v${version}/codex-router-darwin-${arch}.gz`,
+      );
+      expect(readFileSync(join(home, "ran"), "utf8").trim()).toBe(arch);
+      expect(readdirSync(bin)).toEqual(["codex-router"]);
+      expect(statSync(executable).mode & 0o777).toBe(0o700);
+      expect(result.stdout.toString()).not.toContain("export PATH=");
+      expect(readFileSync(shellConfig, "utf8")).toBe("# keep\n");
+      expect(run().exitCode).toBe(1);
+      expect(statSync(executable).isFile()).toBe(true);
+    }
+  });
+
+  test("installs from sibling assets offline and leaves shell startup files alone", () => {
+    const { home, bin, shellConfig, run } = release();
+    const result = run({ PATH: "/usr/bin:/bin" }, true);
+    expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toContain('export PATH="$HOME/.local/bin:$PATH"');
+    expect(readdirSync(bin)).toEqual(["codex-router"]);
+    expect(existsSync(join(home, "request"))).toBe(false);
+    expect(readFileSync(shellConfig, "utf8")).toBe("# keep\n");
+  });
+
+  test("rejects unsupported platforms and conflicts before downloading", () => {
+    const { home, bin, executable, run } = release();
+    expect(run({ OS: "Linux" }).exitCode).toBe(1);
+    expect(run({ CPU: "unknown" }).exitCode).toBe(1);
+    const other = join(home, "codex-router");
+    writeFileSync(other, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    expect(run({ PATH: `${home}:/usr/bin:/bin` }).exitCode).toBe(1);
+    expect(existsSync(bin)).toBe(false);
+    mkdirSync(bin, { recursive: true });
+    symlinkSync("missing", executable);
+    expect(run().exitCode).toBe(1);
+    expect(readlinkSync(executable)).toBe("missing");
+    expect(existsSync(join(home, "request"))).toBe(false);
+  });
+
+  test("rejects redirected binary directories", () => {
+    for (const dir of [".local", ".local/bin"]) {
+      const { home, run } = release();
+      const link = join(home, dir);
+      mkdirSync(dirname(link), { recursive: true });
+      symlinkSync(home, link);
+      expect(run().exitCode).toBe(1);
+      expect(existsSync(join(home, "request"))).toBe(false);
+      expect(existsSync(join(home, "codex-router"))).toBe(false);
+    }
+  });
+
+  test("fails closed on download, integrity or version errors and removes staged files", () => {
+    const { home, bin, archive, run } = release();
+    expect(run({ DOWNLOAD: "failed" }).exitCode).toBe(1);
+    expect(readdirSync(bin)).toEqual([]);
+    writeFileSync(archive, Bun.gzipSync(Buffer.from('#!/bin/sh\ntouch "$HOME/ran"\n')));
+    const mismatch = run();
+    expect(mismatch.exitCode).toBe(1);
+    expect(mismatch.stderr.toString()).toContain("Checksum mismatch");
+    expect(existsSync(join(home, "ran"))).toBe(false);
+    expect(readdirSync(bin)).toEqual([]);
+    const wrong = release("0.0.0");
+    expect(wrong.run().exitCode).toBe(1);
+    expect(readdirSync(wrong.bin)).toEqual([]);
   });
 });

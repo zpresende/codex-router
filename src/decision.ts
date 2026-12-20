@@ -1,5 +1,11 @@
 import { z } from "zod";
 
+// Standard uncached Decisions input. Actual billing can vary with caching, region and context.
+// https://developers.openai.com/api/docs/guides/decisions#pricing-and-availability
+export function estimatedStandardUsd(inputTokens: number) {
+  return inputTokens / 10_000_000;
+}
+
 export const models = ["gpt-6.2-sol", "gpt-6.3-astra"] as const;
 export const efforts = ["low", "medium", "high", "xhigh", "max"] as const;
 type Model = (typeof models)[number];
@@ -14,6 +20,10 @@ export const workers = models.flatMap((model) =>
     name: workerName(model, effort),
   })),
 );
+export function profileLabel({ model, effort }: (typeof workers)[number]) {
+  const family = model === models[0] ? "Sol" : "Astra";
+  return family + " " + effort.charAt(0).toUpperCase() + effort.slice(1);
+}
 
 const directory = z
   .string()
@@ -38,6 +48,7 @@ export const configSchema = z
       )
       .default({}),
     followUps: z.boolean().default(false),
+    showRoute: z.boolean().optional(),
     history: z.boolean().default(false),
     timeoutMs: z.int().min(1000).max(15000).default(9000),
   })
@@ -221,10 +232,19 @@ export async function decide(
       redirect: "error",
       signal,
     });
-    if (!res.ok)
-      throw new RouterError(
-        `Decisions HTTP ${res.status}. Check the project key, credits and request limits.`,
-      );
+    if (!res.ok) {
+      let hint = "Check the project key, credits and request limits.";
+      if (res.status === 401)
+        hint =
+          "Check that the API key is valid for this project at https://platform.openai.com/api-keys";
+      if (res.status === 403)
+        hint =
+          "Check your project access and the Decisions permission for POST /v1/decisions at https://platform.openai.com/api-keys";
+      if (res.status === 429)
+        hint =
+          "Check API credits, monthly spend limits and rate limits. Review usage at https://platform.openai.com/usage";
+      throw new RouterError(`Decisions HTTP ${res.status}. ${hint}`);
+    }
     const decision = parseDecision(await res.json(), request);
     return { ...decision, latencyMs: Math.round(performance.now() - start) };
   } catch (err) {
