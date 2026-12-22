@@ -1,5 +1,5 @@
 import { models, profileLabel, worker } from "./decision";
-import type { stats } from "./history";
+import type { compareUsage, stats } from "./history";
 import type { terminal } from "./terminal";
 
 export type StatsReport = ReturnType<typeof stats>;
@@ -237,5 +237,95 @@ export function formatStats(report: StatsReport, ui: Style, view?: StatsView) {
     hint("Explore time ranges and details with codex-router stats --interactive.");
   }
   if (view) return lines.filter(Boolean).join("\n").replace(/^\n/, "");
+  return lines.join("\n") + "\n";
+}
+
+export function formatComparison(report: ReturnType<typeof compareUsage>, ui: Style) {
+  const { current, previous, days } = report;
+  const { header, muted, paragraph, bold } = ui;
+  const lines = [
+    header("Usage").trimEnd(),
+    paragraph(`Last ${days === 1 ? "24 hours" : count(days) + " days"} and the preceding period`),
+    muted(
+      paragraph(`Current from ${current.since_utc} UTC\nPrevious from ${previous.since_utc} UTC`),
+    ),
+  ];
+  if (report.history === "unknown")
+    lines.push(muted(paragraph("Recording settings could not be read. Run codex-router doctor.")));
+  if (report.history === "uninstalled")
+    lines.push(muted(paragraph("Routing uninstalled. Showing retained records.")));
+  if (report.history === "off")
+    lines.push(
+      muted(paragraph("History is off. Run codex-router history on to record future selections.")),
+    );
+  if (
+    !current.totals.requests &&
+    !previous.totals.requests &&
+    !current.workerTurns &&
+    !previous.workerTurns
+  ) {
+    lines.push("", paragraph("No selections or worker observations recorded in either period."));
+    return lines.join("\n") + "\n";
+  }
+  const metric = (label: string, value: (period: typeof current) => string) => [
+    label,
+    value(current),
+    value(previous),
+  ];
+  const rows = [
+    metric("Prompt selections", (p) => count(p.totals.submissions)),
+    metric("  Sol prompts", (p) => count(p.promptSelections.sol)),
+    metric("  Astra prompts", (p) => count(p.promptSelections.astra)),
+    metric("Manual checks", (p) => count(p.totals.manual)),
+    metric("Retries", (p) => count(p.totals.retries)),
+    ...(current.totals.unknown || previous.totals.unknown
+      ? [metric("Unknown source", (p) => count(p.totals.unknown))]
+      : []),
+    metric("Avg Decisions time", (p) => (p.totals.mean_ms === null ? "—" : time(p.totals.mean_ms))),
+    metric("Token coverage", (p) =>
+      p.totals.requests ? `${count(p.totals.reported)} of ${count(p.totals.requests)}` : "—",
+    ),
+    metric("Input tokens", (p) =>
+      p.totals.known_input_tokens === null ? "—" : count(p.totals.known_input_tokens),
+    ),
+    metric("Est. input cost", (p) => {
+      const t = p.totals;
+      if (t.estimated_standard_usd === null) return "—";
+      return "$" + t.estimated_standard_usd.toFixed(7) + (t.reported < t.requests ? "*" : "");
+    }),
+  ];
+  lines.push(
+    "",
+    table(ui, ["Recorded usage", "Current", "Previous"], rows, 1, () =>
+      rows.map(([name, a, b]) => paragraph(`${name}\nCurrent ${a} · Previous ${b}`)),
+    ).join("\n"),
+  );
+  if ([current, previous].some(({ totals: t }) => t.reported && t.reported < t.requests))
+    lines.push(muted(paragraph("* Partial estimate. Some requests lack token counts.")));
+  lines.push(
+    muted(
+      paragraph(
+        "Decisions estimates use reported input at the uncached rate across all selections. — means unavailable.",
+      ),
+    ),
+  );
+  if (report.execution || current.workerTurns || previous.workerTurns) {
+    lines.push(
+      "",
+      bold(paragraph("Worker activity")),
+      paragraph(
+        `Observed turns · Current ${count(current.workerTurns)} · Previous ${count(previous.workerTurns)}`,
+      ),
+      muted(
+        paragraph("Worker turns are separate from prompt selections. Activity may be missing."),
+      ),
+    );
+  }
+  lines.push(
+    "",
+    paragraph(
+      "Recording gaps and different tasks can change these totals. History lacks coordinator and worker token counts, so subscription savings are unknown.",
+    ),
+  );
   return lines.join("\n") + "\n";
 }

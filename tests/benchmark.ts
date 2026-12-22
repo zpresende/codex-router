@@ -169,16 +169,35 @@ export const participant = tokens
   .refine((p) => validCounts(p) && p.inputTokens > 0 && p.outputTokens > 0);
 type Participant = z.infer<typeof participant>;
 const checks = Object.keys(trials.tuning.expected).length;
+// Observed event boundaries, not exclusive model time. Older runs have no split.
+export const handoffSchema = z.strictObject({
+  dispatchMs: count,
+  workerWindowMs: count.nullable(),
+  finalizeMs: count.nullable(),
+  waits: count,
+});
+type Handoff = z.infer<typeof handoffSchema>;
+export function validHandoff(r: { arm: Arm; turnMs: number; handoff?: Handoff }) {
+  if (!r.handoff) return true;
+  const { dispatchMs, workerWindowMs, finalizeMs } = r.handoff;
+  if (r.arm !== "routed" || dispatchMs > r.turnMs) return false;
+  if (workerWindowMs === null || finalizeMs === null)
+    return workerWindowMs === null && finalizeMs === null;
+  return dispatchMs + workerWindowMs + finalizeMs === r.turnMs;
+}
+
 const resultSchema = z
   .object({
     arm: z.enum(["direct", "routed"]),
     turnMs: z.int().positive(),
+    handoff: handoffSchema.optional(),
     task: z.enum(codingTasks).optional(),
     correct: count,
     checks: z.int().positive(),
     retries: count.max(1),
     participants: z.array(participant),
   })
+  .refine(validHandoff)
   .refine((r) => {
     if (r.correct > r.checks || r.checks !== (r.task ? codingSpecs[r.task].cases.length : checks))
       return false;
@@ -213,6 +232,25 @@ function standardCredits(p: Participant) {
 }
 
 type Run = z.infer<typeof resultSchema>;
+// Keep historical summaries unchanged and never average unavailable splits as zero.
+function handoffSummary(turns: Run[]) {
+  const measured = turns.flatMap((t) => (t.handoff ? [t.handoff] : []));
+  if (!measured.length) return {};
+  const complete = measured.filter((m) => m.workerWindowMs !== null);
+  const mean = (key: "workerWindowMs" | "finalizeMs") =>
+    complete.length ? complete.reduce((n, m) => n + m[key]!, 0) / complete.length : null;
+  return {
+    handoff: {
+      measured: measured.length,
+      complete: complete.length,
+      waits: measured.reduce((n, m) => n + m.waits, 0),
+      meanDispatchMs: measured.reduce((n, m) => n + m.dispatchMs, 0) / measured.length,
+      meanWorkerWindowMs: mean("workerWindowMs"),
+      meanFinalizeMs: mean("finalizeMs"),
+    },
+  };
+}
+
 export function compare(runs: Run[]) {
   function summary(arm: Arm) {
     const turns = runs.filter((t) => t.arm === arm);
@@ -224,6 +262,7 @@ export function compare(runs: Run[]) {
       turns: turns.length,
       retries: turns.reduce((n, t) => n + t.retries, 0),
       meanTurnMs: turns.reduce((n, t) => n + t.turnMs, 0) / turns.length,
+      ...handoffSummary(turns),
       meanStandardCredits: credits(all) / turns.length,
       coordinatorCredits: arm === "routed" ? credits(turns.map((t) => t.participants[0]!)) : 0,
       retryCredits: credits(turns.flatMap((t) => t.participants.slice(2))),
@@ -286,28 +325,51 @@ export function evidence(
   let root = "",
     turn = "",
     retries = 0;
+  let dispatchMs = 0,
+    waits = 0;
+  let completedAt: number | undefined;
+  let handoff: Handoff | undefined;
+  // Duplicate wait and lifecycle reports must not move the completion boundary.
+  function markComplete(child: string, elapsedMs: number) {
+    if (!completed.has(child)) {
+      completed.add(child);
+      if (completed.size === threads.size) completedAt = elapsedMs;
+    }
+  }
   const observer: TrialObserver = {
     routed,
     pending: () => completed.size !== threads.size,
-    onComplete(thread, turnId) {
+    onComplete(thread, turnId, elapsedMs) {
       if (threads.size !== Number(routed) + retries) throw new CompletionError("missing start");
       if (threads.has(thread)) throw new CompletionError("conflict");
       root = thread;
       turn = turnId;
+      if (routed) {
+        // Freeze at parent completion. Late evidence can verify a worker, but
+        // cannot tell us when it finished relative to the final reply.
+        const end = completed.size === threads.size ? completedAt : undefined;
+        handoff = {
+          dispatchMs,
+          workerWindowMs: end === undefined ? null : end - dispatchMs,
+          finalizeMs: end === undefined ? null : elapsedMs - end,
+          waits,
+        };
+      }
     },
-    onItem(item, sender) {
+    onItem(item, sender, elapsedMs) {
       if (
         item.type === "collabAgentToolCall" &&
         item.tool === "wait" &&
         item.status === "completed"
       ) {
+        if (!root) waits++;
         const wait = waitResult.parse(item);
         if (wait.senderThreadId !== sender) throw new CompletionError("conflict");
         for (const child of wait.receiverThreadIds) {
           if (!threads.has(child)) throw new CompletionError("conflict");
           const status = wait.agentsStates[child]?.status;
           if (status === undefined) continue;
-          if (status === "completed") completed.add(child);
+          if (status === "completed") markComplete(child, elapsedMs);
           else if (status === "running" || status === "pendingInit") completed.delete(child);
           else throw new CompletionError("interrupted");
         }
@@ -351,7 +413,7 @@ export function evidence(
           (item.reasoningEffort != null && item.reasoningEffort !== role.effort)
         )
           throw new CompletionError("conflict");
-        if (item.kind === "completed") completed.add(child);
+        if (item.kind === "completed") markComplete(child, elapsedMs);
         else if (item.kind === "interacted") completed.delete(child);
         else throw new CompletionError("conflict");
         return;
@@ -365,6 +427,7 @@ export function evidence(
         item.reasoningEffort !== role.effort
       )
         throw new CompletionError("conflict");
+      if (!threads.size) dispatchMs = elapsedMs;
       threads.set(child, role);
     },
   };
@@ -406,7 +469,7 @@ export function evidence(
     if (participants.reduce((n, p) => n + p.requests, 0) !== rows.length) throw Error();
     for (const r of rows) previous?.requests.add(r.request);
     for (const child of threads.keys()) previous?.children.add(child);
-    return { participants, retries };
+    return { participants, retries, ...(handoff && { handoff }) };
   }
   return { observer, collect };
 }

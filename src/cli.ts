@@ -4,7 +4,6 @@ import {
   buildRequest,
   configSchema,
   decide,
-  profileLabel,
   RouterError,
   worker,
   type Previous,
@@ -26,8 +25,8 @@ import {
   setExecution,
   status,
 } from "./project";
-import { coordinator, routerCommand, type InstallMode } from "./installation";
-import { record, stats } from "./history";
+import { handoff, type InstallMode } from "./installation";
+import { compareUsage, record, stats } from "./history";
 import { probeToken, reportProbe } from "./probe";
 import { openFollowUps } from "./followups";
 import { credential, runSetup, saveKey } from "./credentials";
@@ -135,14 +134,6 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
       warning = true;
     }
     if (probe) await reportProbe(project, probe.token, role.name);
-    const visibility =
-      cfg.showRoute === false
-        ? ""
-        : `In your first progress update, briefly mention the selection (${profileLabel(role)}). If you retry, name the new selection too. A selection does not prove execution. Respect requests for exact output or no updates. `;
-    const retry =
-      role.name === "routed_astra_max"
-        ? "No stronger profile is available."
-        : `If the worker remains unable to finish due to task difficulty, request at most one retry. Run ${routerCommand} retry ${role.name} complexity in the original working directory. If successful, delegate the original task and unresolved checks to the exact returned worker. Never retry a refusal, missing permission or missing information.`;
     return {
       systemMessage:
         [
@@ -153,9 +144,7 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
           .join(" ") || undefined,
       hookSpecificOutput: {
         hookEventName: "UserPromptSubmit",
-        additionalContext:
-          (cfg.mode === "personal" ? coordinator + "\n\n" : "") +
-          `Decisions route for this submission only. Main coordinator must delegate the entire task to ${role.name} (${role.model} at ${role.effort}). If unavailable, report the blocker. ${visibility}${retry} Workers must execute directly without delegation or routing.`,
+        additionalContext: handoff(role, cfg.mode, cfg.showRoute),
       },
     };
   } catch (error) {
@@ -210,9 +199,7 @@ export async function main(args: string[]) {
       throw new RouterError("Usage: codex-router update [--check | --use-binary] [--json]");
     const { update } = await import("./update");
     if (process.stderr.isTTY && !flags.has("--json"))
-      console.error(
-        terminal(process.stderr).next("Checking GitHub for the latest Codex Router release…"),
-      );
+      console.error(terminal(process.stderr).next("Checking the Codex Router installation…"));
     try {
       return update({ check: flags.has("--check"), useBinary: flags.has("--use-binary") });
     } catch (error) {
@@ -227,10 +214,13 @@ export async function main(args: string[]) {
     let json = false;
     let days: number | undefined;
     let interactive = false;
+    let compare = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
       if (arg === "--json" && !json && !interactive) json = true;
-      else if (action === "stats" && arg === "--interactive" && !interactive && !json)
+      else if (action === "stats" && arg === "--compare" && !compare && !interactive)
+        compare = true;
+      else if (action === "stats" && arg === "--interactive" && !interactive && !json && !compare)
         interactive = true;
       else if (
         action === "stats" &&
@@ -243,11 +233,12 @@ export async function main(args: string[]) {
       else
         throw new RouterError(
           action === "stats"
-            ? "Usage: codex-router stats [--days 1-9999] [--json | --interactive] [path]"
+            ? "Usage: codex-router stats [--days 1-9999] [--compare [--json] | --json | --interactive] [path]"
             : `Usage: codex-router ${action} [--json] [path]`,
         );
     }
     if (action === "stats") {
+      if (compare) return compareUsage(projectPaths(target), days);
       const read = (period?: number) => stats(projectPaths(target), period);
       if (interactive && process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY)
         return browseStats(read, days);

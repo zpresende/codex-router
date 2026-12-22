@@ -12,7 +12,10 @@ subscription usage.
 - `src/cli.ts` handles commands and the Codex `UserPromptSubmit` hook. Return the
   selected profile as developer context or block with a safe, actionable reason on failure.
   Ask the coordinator to surface the selection unless `showRoute` is false. Reserve
-  `systemMessage` for warnings.
+  `systemMessage` for warnings. Use the per-turn handoff in `src/installation.ts` to
+  delegate first, wait for the worker without polling and check returned evidence
+  without repeating completed work. Preserve follow-up context, requested formats and
+  the retry rules in both modes. Keep the installed Team block stable.
 - `src/doctor.ts` runs read-only local diagnostics. Reuse the installation checks and
   credential selection order. Skip credential lookup on local failures. Report only the
   key source. Never open databases, run workers or send requests during diagnosis.
@@ -30,14 +33,26 @@ subscription usage.
   Stop on Git discovery errors or orphaned router commands in JSON or inline hooks.
   Preserve source checkouts, other worktrees, local records, backups and shell settings.
   Test with injected stores and disposable homes only.
+- Homebrew owns its formula and updates. Generate the tap formula alongside both macOS
+  archives using the same version and digests. Test in a disposable Homebrew prefix.
+  Project setup and init may link the user shortcut to the verified active formula's
+  stable opt path. Require that same link during diagnostics and routing, even if a
+  pinned keg resolves to the current executable. Never replace a conflict or create
+  links during dry runs. Uninstall
+  removes only the verified shortcut and directs users to Homebrew for package removal.
 - `src/terminal.ts` formats interactive output. Respect `NO_COLOR`, keep hook responses and
   piped command results machine-readable, and mask API keys with at most eight dots. Show
   only recognized shortcut prefixes and fixed labels in menus. Support up and down arrows
   and require Return to confirm. Default to skipping verification and leaving routing off.
-- Load `src/demo.ts` only for `demo`. Replay the verified historical session with paraphrased
-  prompts. Keep the demo independent of Git, credentials, workers, network and local history.
+- Load `src/demo.ts` only for `demo`. Embed only paraphrased prompts and verified outcomes.
+  Distinguish recorded sessions, controlled worker tests and simulated API responses.
+  Check timings and estimated credits against the saved benchmark in tests. Keep the demo
+  independent of Git, credentials, workers, network and local history.
 - Load `src/verify.ts` only for `verify`. Start with doctor and default to finishing
-  offline. Never submit the test, start Codex or change settings from the guide.
+  offline. Separate local passes, warnings and blockers in the terminal and JSON.
+  Warnings require review. Blockers stop the guide before it can offer a prompt.
+  Keep the illustrated walkthrough in sync with the guide and use only an incomplete
+  example check code. Never submit the test, start Codex or change settings from the guide.
   Only the user submits the synthetic prompt after reviewing trust and credits.
   `src/probe.ts` matches that exact one-time prompt in the same checkout through a
   private temporary Unix socket. Send only an outcome digest. Keep ordinary hooks
@@ -45,7 +60,9 @@ subscription usage.
   close on cancellation and require a separate manual worker check in Codex.
 - `src/credentials.ts` handles interactive `setup` and credential selection. Use the environment
   override, then the checkout's Keychain item, then the shared item. Stop on invalid or
-  inaccessible credentials. Verify before saving only when the user confirms credits and
+  inaccessible credentials. Explain API costs and data sharing before key selection.
+  Keep key scope separate from routing mode and recommend only available modes.
+  Verify before saving only when the user confirms credits and
   authorizes one synthetic check. Recheck the active account and checkout after verification,
   including when keeping a saved key. Ask separately before enabling project routing.
   Recheck after the final Keychain read before each setup mutation. Roll back a new
@@ -79,6 +96,9 @@ subscription usage.
   why Personal is unavailable. Warn that concurrent hooks cannot screen prompts before
   Decisions starts. Warn in linked worktrees that Codex can load hooks from the main
   checkout. Review hook discovery with offline `hooks/list` in disposable homes.
+  On Macs with ChatGPT desktop installed, `bun --no-env-file tests/desktop.ts --offline`
+  checks the bundled engine without starting a chat. Keep engine evidence separate
+  from desktop UI verification and live Decisions testing.
 - `src/project.ts` manages preflight, installation, status and removal. Require an explicit
   choice before reusing or resetting valid settings for the selected mode. Recheck the
   filesystem identities of the checkout, .git entry and Git directory, plus the saved
@@ -100,6 +120,9 @@ subscription usage.
   plain `stats` noninteractive and piped output JSON. In `stats --interactive`, reuse the
   snapshot until refresh or a range change. Fit narrow terminals and distinguish
   missing token counts from zero. Keep worker observations separate from selections.
+  For `stats --compare`, read two adjacent, equal UTC periods in one snapshot. Separate
+  prompt selections from other sources and keep subscription savings unknown. Never infer
+  personal savings from model choices, worker activity or differences between periods.
 - `src/execution.ts` observes completed child sampling requests only when history and
   the optional asynchronous PostModelRequest hook are enabled. Keep the default hook
   unchanged. Toggle the hook and its manifest digest together. Store only a scoped
@@ -140,7 +163,7 @@ only. Verify actual model, effort and execution separately when testing integrat
 - Keep synthetic targets in `tests/cases.ts` independent of classifier output. Check coverage
   with `bun --no-env-file tests/evaluate.ts --offline`. The pilot follows real recommendations.
   Use the separate continuity suite to vary the prior profile independently of earlier
-  responses. See README.md for live run sizes.
+  responses. See the [evaluation guide](docs/evaluation.md#live-run-sizes) for live run sizes.
 - `tests/outcomes.ts` runs real subscription worker trials only on explicit request. Keep
   comparisons separate from Decisions classification. Use disposable read-only projects,
   ephemeral sessions, the generated worker instructions and answer keys fixed in advance.
@@ -158,8 +181,10 @@ only. Verify actual model, effort and execution separately when testing integrat
   retry usage, check the resolved profiles and suppress savings if any answer fails.
   Accept completion only for a verified child in the same coordinator turn, from
   its lifecycle event or an explicit completed child status in a coordinator wait.
-  Freeze timing and results at coordinator completion. Bound any additional wait
-  for delayed evidence and reject missing evidence without starting another turn.
+  Freeze timing and results at coordinator completion. Measure first worker start, the
+  worker window, final reporting and completed waits in the benchmark only. Leave the
+  last two time intervals unknown if completion evidence arrives late. Bound any
+  additional wait and reject missing evidence without starting another turn.
   Label Standard rate estimates separately from actual quota and billing.
 - `tests/sessions.ts` separately compares matched three-turn chats with live first
   selections. Check `--offline` first. Require explicit permission for 12 subscription
@@ -168,19 +193,24 @@ only. Verify actual model, effort and execution separately when testing integrat
   in the runner. Accept only the expected synthetic submission once per step through
   the private socket. Check hint continuity and fresh child evidence. Reconcile
   per-turn usage against cumulative totals and report Decisions estimates separately.
+  Decisions latency must fit within dispatch time when measured, otherwise within the turn.
   The only retry is fixed Astra Max for complexity. Preserve the fixed-route benchmark.
 - Run `bun run check` for type checking, Oxlint, Oxfmt check-only and offline tests. Verify
   packaging changes with `bun run build` for the standalone executable. Review changes to
   `scripts/` carefully. The source installer creates a checkout in `~/.local/share/codex-router`
   and links the binary in `~/.local/bin`. The precompiled installer writes a standalone file
   there. Run `bun run package:macos` to prepare both architectures, the versioned download
-  URLs and checksums in `dist/macos/`. Test the generated installer with `--local` and use
+  URLs and checksums in `dist/macos/`. Reject linked directories and unsafe file destinations
+  for all assets and the formula before building and again before replacing any files.
+  Test the generated installer with `--local` and use
   mocked downloads in offline tests. See [release packaging](docs/reference.md#prepare-macos-release-assets).
   Test installation, linking and unlinking with a temporary home and isolated PATH. Both
   installers use `scripts/install-path.zsh`, embedded in the standalone release at packaging
-  time. Offer the PATH edit only in an interactive zsh environment when needed. Require
-  explicit consent, preserve command priority and existing startup file content, and skip
-  unsafe files. Never source the user's startup files. The enable script only calls `init`.
+  time. Keep download progress bars and test summaries interactive. Preserve failure
+  details and full redirected logs. Offer the PATH edit only in an interactive zsh
+  environment when needed. Require explicit consent, preserve command priority and
+  existing startup file content, and skip unsafe files. Never source the user's startup
+  files. The enable script only calls `init`.
   Test credential flows with injected stores and requests. The piped `key` command overwrites
   the shared key without confirmation.
 - Before handoff, review the diff and untracked files, update affected docs and report checks,

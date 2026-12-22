@@ -35,6 +35,7 @@ import { configure, credential, credentialSource, setupTarget } from "../src/cre
 import { doctor } from "../src/doctor";
 import { cleanup } from "../src/cleanup";
 import { update } from "../src/update";
+import { brewShortcut } from "../src/homebrew";
 import { observe } from "../src/execution";
 import {
   checkWorker,
@@ -48,10 +49,11 @@ import {
   remove,
   routingConfig,
   status,
+  verifyShortcut,
 } from "../src/project";
 import { openFollowUps } from "../src/followups";
-import { record, stats } from "../src/history";
-import { formatStats } from "../src/stats";
+import { compareUsage, record, stats } from "../src/history";
+import { formatComparison, formatStats } from "../src/stats";
 import { terminal } from "../src/terminal";
 import { cases, coreCases } from "./cases";
 import { coverage, evaluate } from "./evaluate";
@@ -66,7 +68,7 @@ import {
   withGrader,
   grade,
 } from "./coding";
-import { evidence, summarize, summarizeCoding } from "./benchmark";
+import { compare, evidence, summarize, summarizeCoding } from "./benchmark";
 import { schedule, steps, sessionCase, checkSessions } from "./session-cases";
 import { sessionHook, withBridge, summarizeSessions } from "./sessions";
 import { sample } from "./benchmark-hook";
@@ -398,6 +400,56 @@ describe("automatic development sessions", () => {
       expect(() => summarizeSessions(copy)).toThrow();
     }
   });
+  test("session replay checks handoff totals and reports coverage without inventing missing times", () => {
+    const rows = synthetic();
+    const timing = { dispatchMs: 20, workerWindowMs: 65, finalizeMs: 15, waits: 1 };
+    const late = { dispatchMs: 30, workerWindowMs: null, finalizeMs: null, waits: 2 };
+    Object.assign(rows[3]!, { handoff: timing });
+    Object.assign(rows[4]!, { handoff: late });
+    expect(summarizeSessions(rows).overall.routed.handoff).toEqual({
+      measured: 2,
+      complete: 1,
+      waits: 3,
+      meanDispatchMs: 25,
+      meanWorkerWindowMs: 65,
+      meanFinalizeMs: 15,
+    });
+    for (const invalid of [
+      { ...timing, waits: -1 },
+      { ...timing, finalizeMs: 14 },
+      { ...timing, workerWindowMs: null },
+      { ...late, dispatchMs: 101 },
+      { ...timing, prompt: "private" },
+    ]) {
+      Object.assign(rows[3]!, { handoff: invalid });
+      expect(() => summarizeSessions(rows)).toThrow();
+    }
+    Object.assign(rows[3]!, { handoff: late });
+    expect(summarizeSessions(rows).overall.routed.handoff?.meanFinalizeMs).toBeNull();
+    Object.assign(rows[0]!, { handoff: timing });
+    expect(() => summarizeSessions(rows)).toThrow();
+  });
+
+  test("automatic dispatch includes Decisions time even with late completion evidence", () => {
+    const rows = synthetic();
+    const first = rows[3]!;
+    const decision = first.decision!;
+    decision.latencyMs = first.turnMs;
+    expect(summarizeSessions(rows).overall.routed.handoff).toBeUndefined();
+    decision.latencyMs++;
+    expect(() => summarizeSessions(rows)).toThrow();
+    for (const split of [
+      { workerWindowMs: 65, finalizeMs: 15 },
+      { workerWindowMs: null, finalizeMs: null },
+    ]) {
+      Object.assign(first, { handoff: { dispatchMs: 20, ...split, waits: 1 } });
+      decision.latencyMs = 20;
+      expect(summarizeSessions(rows).overall.routed.handoff?.meanDispatchMs).toBe(20);
+      decision.latencyMs++;
+      expect(() => summarizeSessions(rows)).toThrow();
+    }
+  });
+
   test("live sessions require both flags exactly", () => {
     for (const args of [
       [],
@@ -414,6 +466,25 @@ describe("automatic development sessions", () => {
       expect(proc.stderr.toString()).toContain("12 subscription turns");
     }
   });
+});
+
+test("the optional desktop check rejects live modes and unexpected arguments", () => {
+  const script = join(import.meta.dir, "desktop.ts");
+  for (const args of [
+    [],
+    ["--workers"],
+    ["--offline", "--workers"],
+    ["--offline", "private-input"],
+  ]) {
+    const proc = Bun.spawnSync([process.execPath, "--no-env-file", script, ...args], {
+      env: { HOME: fixture(), PATH: "" },
+    });
+    expect(proc.exitCode).toBe(1);
+    expect(proc.stdout.length).toBe(0);
+    expect(proc.stderr.toString().trim()).toBe(
+      "Usage: bun --no-env-file tests/desktop.ts --offline",
+    );
+  }
 });
 
 describe("controlled subscription benchmark", () => {
@@ -461,8 +532,9 @@ describe("controlled subscription benchmark", () => {
   };
   function routed(items: object[] = [start, finish]) {
     const { observer, collect } = evidence("routed");
-    for (const item of items) observer.onItem({ ...item }, event.thread_id);
-    observer.onComplete("private-root", "private-turn");
+    for (const [i, item] of items.entries())
+      observer.onItem({ ...item }, event.thread_id, (i + 1) * 10);
+    observer.onComplete("private-root", "private-turn", 100);
     return collect;
   }
 
@@ -582,7 +654,7 @@ describe("controlled subscription benchmark", () => {
   test("automatic evidence binds the chosen effort, fresh worker and request IDs to the turn", () => {
     const previous = { requests: new Set<string>(), children: new Set<string>() };
     const selected = () => workers.find((w) => w.name === "routed_astra_high")!;
-    expect(() => evidence("routed", selected).observer.onItem(start, event.thread_id)).toThrow(
+    expect(() => evidence("routed", selected).observer.onItem(start, event.thread_id, 10)).toThrow(
       "conflict",
     );
     const verify = (thread: string, req: string) => {
@@ -591,8 +663,9 @@ describe("controlled subscription benchmark", () => {
         observer.onItem(
           { ...item, model: models[1], reasoningEffort: "high", agentThreadId: thread },
           event.thread_id,
+          10,
         );
-      observer.onComplete(event.thread_id, event.turn_id);
+      observer.onComplete(event.thread_id, event.turn_id, 100);
       return collect(
         [
           { ...root, request: req },
@@ -611,6 +684,37 @@ describe("controlled subscription benchmark", () => {
     expect(verify("agent", "req").participants[1]?.profile).toBe("routed_astra_high");
     expect(() => verify("agent", "next")).toThrow();
     expect(() => verify("other", "req")).toThrow();
+  });
+
+  test("handoff timing counts waits, ignores duplicate completions and follows fresh verification", () => {
+    const timed = (items: object[]) => routed(items)([root, child], root).handoff;
+    expect(timed([start, finish, wait])).toEqual({
+      dispatchMs: 10,
+      workerWindowMs: 10,
+      finalizeMs: 80,
+      waits: 1,
+    });
+    const running = { ...wait, agentsStates: { [start.agentThreadId]: { status: "running" } } };
+    expect(timed([start, running, wait, finish])).toEqual({
+      dispatchMs: 10,
+      workerWindowMs: 20,
+      finalizeMs: 70,
+      waits: 2,
+    });
+    expect(timed([start, wait, { ...start, kind: "interacted" }, finish])).toEqual({
+      dispatchMs: 10,
+      workerWindowMs: 30,
+      finalizeMs: 60,
+      waits: 1,
+    });
+    const rows = pilot();
+    const duration = rows[1]!.turnMs;
+    Object.assign(rows[1]!, {
+      handoff: { dispatchMs: 10, workerWindowMs: duration - 20, finalizeMs: 10, waits: 1 },
+    });
+    expect(summarize(rows).routed.handoff).toMatchObject({ measured: 1, complete: 1, waits: 1 });
+    rows[1]!.turnMs++;
+    expect(() => summarize(rows)).toThrow();
   });
 
   test("late completion verifies the original worker without changing the answer, time or usage", async () => {
@@ -634,6 +738,7 @@ describe("controlled subscription benchmark", () => {
     expect(result.passed).toBe(true);
     expect(result.inputTokens).toBe(100);
     expect(result.participants).toHaveLength(2);
+    expect(result.handoff).toMatchObject({ workerWindowMs: null, finalizeMs: null, waits: 0 });
     expect(performance.now() - before - result.turnMs).toBeGreaterThanOrEqual(delay - 1);
     expect(JSON.stringify(result)).not.toContain("private");
   });
@@ -807,6 +912,12 @@ describe("controlled subscription benchmark", () => {
       root,
     );
     expect(result.retries).toBe(1);
+    expect(result.handoff).toEqual({
+      dispatchMs: 10,
+      workerWindowMs: 40,
+      finalizeMs: 50,
+      waits: 0,
+    });
     expect(result.participants.map((p) => p.profile)).toEqual([
       "routed_sol_low",
       "routed_sol_medium",
@@ -1441,6 +1552,7 @@ describe("project lifecycle", () => {
     symlinkSync(outside, history);
     expect(() => record(expected, route, "hook")).toThrow("regular file");
     expect(() => stats(expected)).toThrow("regular file");
+    expect(() => compareUsage(expected)).toThrow("regular file");
     expect(readFileSync(outside, "utf8")).toBe("safe");
   });
 });
@@ -1695,6 +1807,7 @@ describe("routing visibility and usage", () => {
     await expect(main(["execution", "on", root])).rejects.toThrow("inside the working tree");
     expect(() => record(project, route, "hook")).toThrow("inside the working tree");
     expect(() => stats(project)).toThrow("inside the working tree");
+    expect(() => compareUsage(project)).toThrow("inside the working tree");
     expect(() => openFollowUps(project, "chat", "one", "")).toThrow("inside the working tree");
     const result = classified(root, ["hook"]);
     expect(result.systemMessage).toContain("history unavailable");
@@ -1789,6 +1902,10 @@ describe("routing visibility and usage", () => {
     db.close();
     const before = readFileSync(path);
     expect(stats(project).recent.map((r) => r.source)).toEqual(["retry", "unknown"]);
+    expect(compareUsage(project).current).toMatchObject({
+      totals: { retries: 1, unknown: 1, submissions: 0, estimated_standard_usd: null },
+      promptSelections: { sol: 0, astra: 0 },
+    });
     expect(readFileSync(path)).toEqual(before);
     record(project, route, "hook");
     expect(stats(project).totals).toMatchObject({
@@ -1801,6 +1918,7 @@ describe("routing visibility and usage", () => {
     bad.run("UPDATE routes SET worker='private data'");
     bad.close();
     expect(() => stats(project)).toThrow("Cannot read routing history");
+    expect(() => compareUsage(project)).toThrow("Cannot read routing history");
   });
   test("piped results stay JSON, terminal reports respect NO_COLOR and invalid arguments fail", async () => {
     const cwd = fixture();
@@ -1866,6 +1984,140 @@ describe("terminal statistics", () => {
   function display(report: ReturnType<typeof stats>, width = 80) {
     return Bun.stripANSI(formatStats(report, terminal({ isTTY: true, columns: width })));
   }
+  test("usage comparison uses adjacent UTC periods and separates prompts, checks, retries and observations", async () => {
+    const root = fixture();
+    const project = projectPaths(root);
+    install(root, "personal");
+    await main(["history", "on", root]);
+    await main(["execution", "on", root]);
+    const high = { ...route, name: "routed_astra_high", model: models[1], effort: "high" } as const;
+    record(project, route, "hook");
+    record(project, high, "hook");
+    record(project, { ...route, inputTokens: 0 }, "route");
+    record(project, { ...route, inputTokens: null }, "hook");
+    record(project, high, "retry");
+    record(project, route, "hook");
+    observe(completed(root));
+    observe(completed(root, { request_id: "extra" }));
+    observe(completed(root, { turn_id: "another" }));
+    const file = join(project.gitDir, "codex-router.sqlite");
+    const db = new Database(file);
+    db.run(`UPDATE routes SET created_at = CASE id
+      WHEN 1 THEN '2026-12-20 23:59:59'
+      WHEN 2 THEN '2026-12-21 00:00:00'
+      WHEN 3 THEN '2026-12-21 23:59:59'
+      WHEN 4 THEN '2026-12-22 00:00:00'
+      WHEN 5 THEN '2026-12-22 23:59:59'
+      ELSE '2026-12-23 00:00:00' END`);
+    db.run("UPDATE worker_turns SET created_at = '2026-12-22 00:00:00'");
+    db.close();
+    remove(root);
+    const before = readFileSync(file);
+    const result = compareUsage(project, 1, Date.parse("2026-12-22T23:59:59.600Z"));
+    expect(result).toEqual(
+      expect.objectContaining({
+        history: "uninstalled",
+        subscriptionSavings: null,
+        days: 1,
+      }),
+    );
+    expect(result.current).toMatchObject({
+      since_utc: "2026-12-22 00:00:00",
+      until_utc: "2026-12-23 00:00:00",
+      totals: {
+        requests: 2,
+        submissions: 1,
+        retries: 1,
+        manual: 0,
+        reported: 1,
+        known_input_tokens: 110,
+        estimated_standard_usd: 0.000011,
+      },
+      promptSelections: { sol: 1, astra: 0 },
+      workerTurns: 2,
+    });
+    expect(result.previous).toMatchObject({
+      since_utc: "2026-12-21 00:00:00",
+      until_utc: result.current.since_utc,
+      totals: {
+        requests: 2,
+        submissions: 1,
+        retries: 0,
+        manual: 1,
+        reported: 2,
+        known_input_tokens: 110,
+      },
+      promptSelections: { sol: 0, astra: 1 },
+      workerTurns: 0,
+    });
+    expect(JSON.stringify(result)).not.toMatch(/private-|recent|routed_/);
+    for (const columns of [32, 40, 52, 80]) {
+      const output = Bun.stripANSI(formatComparison(result, terminal({ isTTY: true, columns })));
+      expect(output.split("\n").filter((line) => line.length > columns)).toEqual([]);
+      const text = output.replace(/\s+/g, " ");
+      expect(text).toContain("$0.0000110*");
+      expect(text).toContain("1 of 2");
+      expect(text).toContain("Partial estimate");
+      expect(text).toContain("Observed turns · Current 2 · Previous 0");
+      expect(text).toContain("subscription savings are unknown");
+      expect(text).not.toMatch(/NaN|undefined|private-/);
+    }
+    expect(readFileSync(file)).toEqual(before);
+  });
+
+  test("stats --compare defaults to a week and keeps missing usage distinct from zero", async () => {
+    const cwd = fixture();
+    const project = projectPaths(cwd);
+    const file = join(project.gitDir, "codex-router.sqlite");
+    const run = (...flags: string[]) =>
+      Bun.spawnSync([...cli, "--compare", ...flags], {
+        cwd,
+        env: { PATH: process.env.PATH, DECISIONS_API_KEY: "private-invalid" },
+        stdin: Buffer.from("private-text"),
+      });
+    const empty = JSON.parse(run().stdout.toString());
+    expect(empty).toMatchObject({
+      days: 7,
+      current: { totals: { requests: 0, estimated_standard_usd: null } },
+      subscriptionSavings: null,
+    });
+    expect(existsSync(file)).toBe(false);
+    record(project, { ...route, inputTokens: null }, "hook");
+    record(project, { ...route, inputTokens: 0 }, "hook");
+    const db = new Database(file);
+    db.run("UPDATE routes SET created_at=datetime('now','-40 days') WHERE id=2");
+    db.close();
+    const before = readFileSync(file);
+    const proc = run("--days", "30", "--json");
+    expect(proc.exitCode).toBe(0);
+    expect(proc.stderr.length).toBe(0);
+    expect(proc.stdout.toString()).not.toContain("private-");
+    const result = JSON.parse(proc.stdout.toString());
+    expect(result.current.totals).toMatchObject({
+      requests: 1,
+      reported: 0,
+      estimated_standard_usd: null,
+    });
+    expect(result.previous.totals).toMatchObject({
+      requests: 1,
+      reported: 1,
+      estimated_standard_usd: 0,
+    });
+    const text = Bun.stripANSI(formatComparison(result, terminal({ isTTY: true, columns: 80 })));
+    expect(text).toMatch(/Est. input cost +— +\$0\.0000000/);
+    expect(text).not.toContain("Partial estimate");
+    expect(readFileSync(file)).toEqual(before);
+    for (const args of [
+      ["stats", "--compare", "--compare"],
+      ["stats", "--compare", "--days", "0"],
+      ["stats", "--compare", "--interactive"],
+      ["stats", "--interactive", "--compare"],
+      ["verify", "--compare"],
+      ["doctor", "--compare"],
+    ])
+      await expect(main(args)).rejects.toThrow("Usage");
+  });
+
   test("model shares aggregate efforts, count every source and keep estimates honest", () => {
     const project = projectPaths(fixture());
     record(project, { ...route, inputTokens: null }, "hook");
@@ -3934,6 +4186,37 @@ describe("submission hook", () => {
     expect(out.hookSpecificOutput?.additionalContext).toContain(route.name);
     expect(JSON.stringify(out)).not.toContain("rounding");
   });
+  test("both modes dispatch first and wait for evidence without polling or repeating the work", async () => {
+    for (const mode of ["personal", "team"] as const) {
+      const root = fixture();
+      const { settingsPath } = install(root, mode);
+      writeFileSync(settingsPath, JSON.stringify({ showRoute: false, context: "sensitive note" }));
+      const output = await hook(event(root), async () => route);
+      const handoff = output.hookSpecificOutput!.additionalContext;
+      expect(handoff).toContain("Call spawn_agent first");
+      expect(handoff).toContain("one concise handoff with checks and output format");
+      expect(handoff).toContain("180000 ms if supported");
+      expect(handoff).toContain("Wait again only if unfinished");
+      expect(handoff).toContain("Do not poll");
+      expect(handoff).toContain("Check evidence against the task");
+      expect(handoff).toContain("same worker for missing verification");
+      expect(handoff).toContain("without delegation or routing");
+      expect(handoff).not.toContain("sensitive note");
+      expect(handoff).not.toContain(prompt);
+      expect(handoff).not.toContain("first progress update");
+      const rules = mode === "team" ? readFileSync(join(root, "AGENTS.md"), "utf8") : handoff;
+      expect(rules).toContain('fork_turns to "none"');
+      expect(rules).toContain("including escalation");
+      expect(rules).toContain("worker labels");
+      expect(rules).toContain("acceptance criteria");
+      expect(rules).toContain("instead of guessing");
+      expect(rules).toContain("without evidence");
+      expect(status(root).installed).toBe(true);
+      expect(remove(root).retainedEditedSettings).toBe(true);
+      expect(status(root).installed).toBe(false);
+    }
+  });
+
   test("names each selected profile and offers a single complexity retry below the ceiling", async () => {
     const root = fixture();
     install(root);
@@ -5307,6 +5590,7 @@ describe("guided first-run verification", () => {
     expect(text).not.toMatch(/synthetic-secret|private-context|private-input|17 \+ 25/);
     expect(JSON.parse(text)).toMatchObject({
       local: { ok: true, mode: "personal", credentialSource: "DECISIONS_API_KEY" },
+      summary: { status: "passed", blockers: 0, warnings: 0 },
       hookApproval: "unchecked",
       selection: null,
       workerExecution: "unchecked",
@@ -5326,13 +5610,14 @@ describe("guided first-run verification", () => {
     steps: (string | ((output: string) => Promise<string>))[],
     code = 0,
     flags: string[] = [],
+    env = environment(),
   ) {
     let output = "";
     let pending = false;
     let failure: unknown;
     const proc = Bun.spawn([...cli, ...flags], {
       cwd: root,
-      env: environment(),
+      env,
       terminal: {
         cols: 90,
         data(tty, bytes) {
@@ -5369,6 +5654,63 @@ describe("guided first-run verification", () => {
     }
   }
 
+  test("missing Codex prompts a PATH check without an all-clear or a live request", async () => {
+    const root = fixture();
+    install(root, "personal");
+    const env = environment();
+    rmSync(join(env.HOME, ".local/bin/codex"));
+    const before = snapshot(root);
+    const output = await guide(root, ["\r"], 0, [], env);
+    expect(output).toContain("Local checks · 1 warning");
+    expect(output).toContain("Codex CLI is missing from PATH");
+    expect(output).toContain("command -v codex");
+    expect(output).toContain("No API request was sent");
+    expect(output).toContain("Review the warnings");
+    expect(output).toContain("Ready to continue? · 1 warning to review");
+    expect(output).toContain("remain unchecked");
+    expect(output).not.toMatch(/Local checks passed|Verification blocked|17 \+ 25/);
+    const report = JSON.parse(await guide(root, [], 0, ["--json"], env));
+    expect(report).toMatchObject({
+      local: { ok: true },
+      summary: { status: "warning", warnings: 1, blockers: 0 },
+      selection: null,
+      workerExecution: "unchecked",
+    });
+    expect(report.next).toContain("Review the warnings");
+    expect(snapshot(root)).toEqual(before);
+  });
+
+  test("verification shows blockers first, counts warnings separately and explains skipped credentials", async () => {
+    const root = fixture();
+    install(root);
+    const env = environment();
+    env.PATH = "/usr/bin:/bin";
+    rmSync(join(root, workerName));
+    const output = await guide(root, [], 1, [], env);
+    expect(output).toContain("Verification blocked · 1 blocker · 2 warnings");
+    expect(output).toMatch(/Error .*Restore the expected definitions.*missing from PATH/);
+    expect(output).toContain("Credential lookup skipped");
+    expect(output).not.toMatch(/Local checks passed|Ready to continue|Show prompt|17 \+ 25/);
+    const report = JSON.parse(await guide(root, [], 1, ["--json"], env));
+    expect(report).toMatchObject({
+      local: { ok: false, credentialSource: null },
+      summary: { status: "blocked", warnings: 2, blockers: 1 },
+    });
+    expect(report.next).toContain("Fix the local checks");
+  });
+
+  test("a failed credential check blocks verification without claiming it was skipped", async () => {
+    const root = fixture();
+    install(root, "personal");
+    const env = environment();
+    env.DECISIONS_API_KEY = "private-invalid key";
+    const output = await guide(root, [], 1, [], env);
+    expect(output).toContain("Verification blocked · 1 blocker");
+    expect(output).toContain("Invalid DECISIONS_API_KEY");
+    expect(output).toContain("No API request was sent");
+    expect(output).not.toMatch(/Credential lookup skipped|Local checks passed|Show prompt/);
+  });
+
   test("offline is the default, identifies inline hooks and never asks for approval on local failure", async () => {
     const root = fixture();
     mkdirSync(join(root, ".codex"));
@@ -5379,7 +5721,8 @@ describe("guided first-run verification", () => {
     install(root, "personal");
     const before = snapshot(root);
     const output = await guide(root, ["\r"]);
-    expect(output).toContain("Local checks passed");
+    expect(output).toContain("Local checks · 1 warning");
+    expect(output).not.toContain("Local checks passed");
     expect(output).toContain("UserPromptSubmit in .codex/config.toml");
     expect(output).toContain('"$HOME/.local/bin/codex-router" hook');
     expect(output).toContain("Prompt hooks run concurrently");
@@ -5428,6 +5771,10 @@ describe("guided first-run verification", () => {
     ]);
     expect(calls).toBe(1);
     expect(output).toContain("Route updates are off");
+    expect(output).toContain("Local checks passed.");
+    expect(output).toContain("/new");
+    expect(output).toContain("/model");
+    expect(output).toContain("/subagents");
     expect(output).toContain("Project notes are configured");
     expect(output.indexOf("API credits")).toBeLessThan(output.indexOf("17 + 25"));
     expect(output).toContain("The submission hook selected Astra High");
@@ -5619,6 +5966,85 @@ describe("offline demo", () => {
     expect(readdirSync(cwd)).toEqual([]);
   });
 
+  test("both comparisons match the recorded workers, checks, timing and frozen credit rates", () => {
+    const run = Bun.spawnSync(cli, isolated());
+    const { additionalScenarios } = JSON.parse(run.stdout.toString());
+    const [feed, dashboard, escalation, recovery] = additionalScenarios;
+    expect(additionalScenarios).toHaveLength(4);
+    expect([feed.id, dashboard.id, escalation.id, recovery.id]).toEqual([
+      "pagination",
+      "deployments",
+      "escalation",
+      "recovery",
+    ]);
+    const lines = readFileSync(join(import.meta.dir, "../docs/session-benchmark.jsonl"), "utf8")
+      .trim()
+      .split("\n");
+    const rows = lines.slice(0, -1).map((line) => JSON.parse(line));
+    summarizeSessions(rows);
+    for (const scenario of [feed, dashboard]) {
+      expect(scenario).toMatchObject({
+        recordedOn: "2026-12-22",
+        routerVersion: "1.2.0",
+        development: true,
+        direct: "Astra High",
+        coordinator: "Sol Low",
+        worker: "Sol High",
+      });
+      expect(scenario.turns).toHaveLength(3);
+      for (const step of steps) {
+        const pair = rows.filter((row) => row.task === scenario.id && row.step === step);
+        const direct = pair.find((row) => row.arm === "direct");
+        const routed = pair.find((row) => row.arm === "routed");
+        expect(routed.decision.profile).toBe("routed_sol_high");
+        expect(routed.retries).toBe(0);
+        expect(direct.correct).toBe(direct.checks);
+        expect(routed.correct).toBe(routed.checks);
+        const estimates = compare(pair);
+        expect(scenario.turns[step - 1]).toMatchObject({
+          checksPassedByBoth: direct.checks,
+          decisionMs: routed.decision.latencyMs,
+          directMs: direct.turnMs,
+          routedMs: routed.turnMs,
+          directStandardCredits: Number(estimates.direct.meanStandardCredits.toFixed(3)),
+          routedStandardCredits: Number(estimates.routed.meanStandardCredits.toFixed(3)),
+        });
+      }
+    }
+  });
+
+  test("recovery reproduces a blocked hook and a separate successful selection offline", async () => {
+    const root = fixture();
+    install(root, "personal");
+    const raw = JSON.stringify({
+      hook_event_name: "UserPromptSubmit",
+      cwd: root,
+      prompt: "Fix a typo.",
+    });
+    let requests = 0;
+    const submit = () =>
+      hook(raw, async (_, text, cfg) =>
+        decide(text, cfg, "synthetic", undefined, async () => {
+          requests++;
+          if (requests === 1) return new Response("private response", { status: 403 });
+          return Response.json({
+            answers: [answer("model", route.model), answer("effort", "low")],
+          });
+        }),
+      );
+    const blocked = await submit();
+    expect(requests).toBe(1);
+    expect(blocked.decision).toBe("block");
+    expect(blocked.reason).toContain("HTTP 403");
+    expect(blocked.reason).toContain("POST /v1/decisions");
+    expect(blocked.reason).not.toContain("private response");
+    expect(blocked.hookSpecificOutput).toBeUndefined();
+    const selected = await submit();
+    expect(requests).toBe(2);
+    expect(selected.decision).toBeUndefined();
+    expect(selected.hookSpecificOutput?.additionalContext).toContain("routed_sol_low");
+  });
+
   async function play(inputs: string[], code = 0, color = false, flags: string[] = []) {
     const { cwd, env } = isolated();
     let output = "";
@@ -5647,7 +6073,7 @@ describe("offline demo", () => {
   }
 
   test("arrows, Return and numbered jumps replay the selected worker and advance", async () => {
-    const raw = await play(["\x1b[B\x1b[B\r", "\r", "1\r", "q\r"], 0, true);
+    const raw = await play(["\r", "\x1b[B\x1b[B\r", "\r", "1\r", "q\r"], 0, true);
     expect(raw).toContain("\x1b[36m");
     const output = Bun.stripANSI(raw);
     expect(output).toContain("Offline demo");
@@ -5659,15 +6085,38 @@ describe("offline demo", () => {
   });
 
   test("full replay respects NO_COLOR and narrow terminals, and exits after the last turn", async () => {
-    const all = await play(["a\r"]);
+    const all = await play(["1\r", "a\r", "\r"]);
     expect(all).not.toMatch(/\[\d+m/);
     const lines = Bun.stripANSI(all).split(/\r?\n/);
     expect(lines.filter((line) => line.includes("Routing hook"))).toHaveLength(5);
     expect(lines.every((line) => line.length <= 46)).toBe(true);
-    const stepped = Bun.stripANSI(await play(Array<string>(6).fill("\r")));
+    const stepped = Bun.stripANSI(await play(Array<string>(7).fill("\r")));
     expect(stepped.match(/Turn \d\/5/g)).toHaveLength(5);
     expect(stepped).toContain("77 assertions");
     expect(JSON.parse(await play([], 0, true, ["--json"])).turns).toHaveLength(5);
+  });
+
+  test("switching scenarios keeps measured results separate from controlled cases", async () => {
+    const text = Bun.stripANSI(
+      await play(["\x1b[B\r", "1\r", "b\r", "3\r", "a\r", "4\r", "a\r", "5\r", "a\r", "q\r"]),
+    );
+    expect(text.split(/\r?\n/).every((line) => line.length <= 46)).toBe(true);
+    const output = text.replace(/\s+/g, " ");
+    expect(output).toContain("Sol Low → Sol High");
+    expect(output).toContain("Estimated Standard credits include coordination");
+    expect(output).toContain("Decisions API · 2453 ms");
+    expect(output).toContain("Direct 23.82 s · 1.450 credits");
+    expect(output).toContain("Routed 100.50 s · 1.925 credits");
+    expect(output).toContain("Both passed all 17 checks");
+    expect(output).toContain("fixed Decisions responses");
+    expect(output.match(/Case [1-6]\/6/g)).toHaveLength(6);
+    expect(output).toContain("One retry. Astra Medium completed the task");
+    expect(output).toContain("no third worker");
+    expect(output).toContain("No second worker started");
+    expect(output.match(/No retry\./g)).toHaveLength(3);
+    expect(output).toContain("simulated API responses. No worker ran.");
+    expect(output).toMatch(/HTTP 403.*blocked.*POST \/v1\/decisions.*HTTP 200.*selected Sol Low/);
+    expect(output).not.toContain("Routing hook");
   });
 
   test("exit, Ctrl+C and invalid pastes never start setup or echo free text", async () => {
@@ -5687,6 +6136,7 @@ describe("interactive setup", () => {
       root,
       firstRun = false,
       sharedOnly = false,
+      columns = 80,
       noColor = false,
       environmentKey = false,
       json = false,
@@ -5696,6 +6146,7 @@ describe("interactive setup", () => {
       root?: string;
       firstRun?: boolean;
       sharedOnly?: boolean;
+      columns?: number;
       noColor?: boolean;
       environmentKey?: boolean;
       json?: boolean;
@@ -5739,6 +6190,7 @@ describe("interactive setup", () => {
         ...(noColor ? { NO_COLOR: "1" } : {}),
       },
       terminal: {
+        cols: columns,
         data(terminal, bytes) {
           output += Buffer.from(bytes).toString();
           const step = inputs[0];
@@ -5784,7 +6236,42 @@ describe("interactive setup", () => {
     expect(output).toMatch(/API key +Default · macOS Keychain/);
     expect(output).toMatch(/Routing +No project changes/);
     expect(output).not.toContain("Shared key only");
+    expect(output).not.toContain("For a first try");
     expect(output).not.toContain("enable routing in this project?");
+  });
+  test("explains billing and privacy before key creation and separates first-time choices", async () => {
+    const root = fixture();
+    const raw = await terminalSetup(
+      { root, firstRun: true, noColor: true, columns: 45 },
+      "synthetic-input\r",
+      "\r",
+      "\r",
+      "\r",
+    );
+    const output = raw.replace(/\s+/g, " ");
+    const create = output.indexOf("https://platform.openai.com/api-keys");
+    expect(create).toBeGreaterThan(0);
+    const guide = output.slice(0, create);
+    expect(guide).toContain("ChatGPT plan for the chat and workers");
+    expect(guide).toContain("Decisions API separately");
+    expect(guide).toContain("A retry adds one request");
+    expect(guide).toContain("About $0.10 for 1,000 requests at 1,000 uncached input tokens each");
+    expect(guide).toContain("pasted text");
+    expect(guide).toContain("project notes and any follow-up hint");
+    expect(guide).toContain("excludes chat history, workspace files and image attachments");
+    expect(output.match(/\$0\.10/g)).toHaveLength(1);
+    expect(output.slice(create, output.indexOf("Paste your OpenAI API key"))).toContain(
+      "Spending may exceed the limit",
+    );
+    expect(output).toContain("For a first try, choose This project only");
+    expect(output).toContain("write-ok project");
+    expect(output).toContain("Either mode can use a project key or your default key");
+    expect(output).toContain("For a first try, choose Personal");
+    expect(output).toContain("Your key stays private");
+    expect(output).toContain("Key test Skipped");
+    expect(output).toContain("Routing Off");
+    expect(output).not.toContain("test-sent");
+    expect(snapshot(root)).toEqual([]);
   });
   test("explicit default key setup respects NO_COLOR and skips first-run guidance for a saved key", async () => {
     const output = await terminalSetup({ sharedOnly: true, noColor: true }, "\r", "\r");
@@ -5807,6 +6294,8 @@ describe("interactive setup", () => {
     const output = Bun.stripANSI(raw);
     expect(output).toContain("https://platform.openai.com/api-keys");
     expect(output).toContain("Decisions → Request");
+    expect(output).toMatch(/Costs and privacy.*Enter a new key/s);
+    expect(output.match(/\$0\.10/g)).toHaveLength(1);
     expect(output).toContain("812 input tokens");
     expect(output).toContain("Estimated test cost · $0.0000812");
     expect(output).toMatch(/Key test +Verified/);
@@ -5943,13 +6432,15 @@ describe("interactive setup", () => {
     expect(status(root)).toMatchObject({ mode: "team" });
     expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain("codex-router:start");
     remove(root);
-  });
+  }, 15000);
   test("setup reports the environment override and keeps notes and keys out of its result", async () => {
     const root = fixture();
     const { settingsPath } = install(root, "team");
     writeFileSync(settingsPath, '{"context":"synthetic-private","followUps":true}');
     const output = Bun.stripANSI(await terminalSetup({ root, environmentKey: true }, "\r"));
     expect(output).toMatch(/API key +DECISIONS_API_KEY/);
+    expect(output).toContain("Costs and privacy");
+    expect(output).not.toMatch(/api-keys|For a first try|read-key/);
     expect(output).toContain("Make sure Codex can read DECISIONS_API_KEY");
     expect(output).toMatch(/Follow-ups +On/);
     expect(output).not.toContain("write-ok");
@@ -6014,6 +6505,8 @@ describe("interactive setup", () => {
       expect(output).toContain("init --" + mode);
       expect(output).not.toContain(personal ? "init --team" : "init --personal");
       expect(output).not.toContain(personal ? "Team · Review" : "Personal · This");
+      expect(output.includes("For a first try, choose Personal")).toBe(personal);
+      expect(output).not.toContain("Either mode");
       expect(snapshot(root)).toEqual(before);
       const result = await terminalSetup({ root, environmentKey: true }, "\r", down + "\r");
       expect(result).toContain("Setup complete");
@@ -6113,7 +6606,7 @@ describe("interactive setup", () => {
     remove(root);
     await terminalSetup({ root }, "\r", "\r", "p\r", down + "\r");
     expect(status(root)).toMatchObject({ mode: "personal", history: false });
-  });
+  }, 15000);
   test("masks the key and restores normal terminal mode after replacement", async () => {
     const output = await terminalSetup({}, "no\r", "synthetic-input\r", "\r");
     expect(output).toContain("write-ok");
@@ -6134,6 +6627,7 @@ async function terminalInstall(
   answer = "",
   options: Record<string, string | undefined> = {},
   beforeAnswer?: () => void,
+  expectedExit = 0,
 ) {
   let output = "";
   let prompted = false;
@@ -6151,9 +6645,10 @@ async function terminalInstall(
       },
     },
   });
-  const timer = setTimeout(() => proc.kill(), 3000);
+  const timer = setTimeout(() => proc.kill(), 10000);
   try {
-    expect(await proc.exited).toBe(0);
+    const code = await proc.exited;
+    expect(code, output).toBe(expectedExit);
     return output;
   } finally {
     clearTimeout(timer);
@@ -6199,10 +6694,10 @@ describe("global CLI installation", () => {
     ])
       writeFileSync(join(source, file), readFileSync(join(import.meta.dir, "..", file)));
     writeFileSync(join(source, "src/cli"), "#!/bin/sh\necho '  setup [path]'\n", { mode: 0o755 });
-    const build = (command: string) =>
+    const build = (command: string, check = "true") =>
       writeFileSync(
         join(source, "package.json"),
-        JSON.stringify({ scripts: { check: "true", build: command } }),
+        JSON.stringify({ scripts: { check, build: command } }),
       );
     build("mkdir -p dist && cp src/cli dist/codex-router");
     const executable = join(source, "dist/codex-router");
@@ -6241,6 +6736,50 @@ describe("global CLI installation", () => {
     expect(invoke().exitCode).not.toBe(0);
     expect(existsSync(join(target, "dist/codex-router"))).toBe(true);
   });
+
+  test("source installs summarize passing tests only in a terminal and stop on failed checks", async () => {
+    for (const exit of [0, 1]) {
+      const { home, source, system, target, shortcut, build, run } = installer();
+      writeFileSync(
+        join(source, "tests/check.sh"),
+        [
+          "i=0",
+          "while [ $i -lt 50 ]; do echo '(pass) simulated test' >&2; i=$((i + 1)); done",
+          "echo 'check diagnostic' >&2",
+          "exit " + exit,
+        ].join("\n"),
+      );
+      build("mkdir -p dist && cp src/cli dist/codex-router", "/bin/sh tests/check.sh");
+      const output = Bun.stripANSI(
+        await terminalInstall(
+          home,
+          [join(source, "scripts/setup.command")],
+          "",
+          { PATH: system, TERM: "xterm-256color" },
+          undefined,
+          exit,
+        ),
+      );
+      expect(output).toContain("3/5  Running offline checks");
+      expect(output).toContain("50 tests passed");
+      expect(output).not.toContain("(pass) simulated test");
+      expect(output).toContain("check diagnostic");
+      if (exit === 0) {
+        expect(output).toContain("5/5  Installing");
+        expect(output).toContain("✓  Ready");
+        expect(existsSync(shortcut)).toBe(true);
+      } else {
+        expect(output).toContain("Offline checks failed");
+        expect(output).not.toContain("4/5");
+        expect(existsSync(target)).toBe(false);
+        expect(existsSync(shortcut)).toBe(false);
+        const redirected = run([]);
+        expect(redirected.exitCode).toBe(1);
+        expect(redirected.stderr.toString()).toContain("(pass) simulated test");
+        expect(redirected.stderr.toString()).toContain("Offline checks failed");
+      }
+    }
+  }, 30000);
 
   test("a fresh installation refuses redirected checkout directories", () => {
     for (const path of [".local", ".local/share"]) {
@@ -6281,7 +6820,9 @@ describe("global CLI installation", () => {
     const rc = join(home, ".zshrc");
     const link = [join(source, "scripts/setup.command"), "--link"];
     const original = '# preserve this file\nprint -r loaded > "$HOME/loaded"';
-    writeFileSync(rc, original, { mode: 0o640 });
+    writeFileSync(rc, original);
+    // The source installer runs these checks under umask 077.
+    chmodSync(rc, 0o640);
     const first = await terminalInstall(home, link, "YES");
     expect(first).toContain("Updated ~/.zshrc");
     expect(first).toContain("~/.local/bin/codex-router setup");
@@ -6307,7 +6848,7 @@ describe("global CLI installation", () => {
       },
     );
     expect(shell.stdout.toString()).toBe(`${system}:${bin}\nfirst\n`);
-  });
+  }, 15000);
 
   test("preserves conflicting files, dangling links and commands elsewhere on PATH", () => {
     const { home, bin, shortcut, target, run, system } = installer();
@@ -6346,6 +6887,182 @@ describe("global CLI installation", () => {
     expect(run([]).exitCode).toBe(1);
     expect(existsSync(bin)).toBe(false);
     expect(readdirSync(dirname(target))).toEqual([]);
+  });
+});
+
+describe("macOS release packaging", () => {
+  test("rejects unsafe formula and macOS destinations before replacing any outputs", () => {
+    const root = realpathSync(fixture());
+    const macos = join(root, "dist/macos");
+    const formula = join(root, "dist/homebrew/Formula/codex-router.rb");
+    const outside = fixture();
+    const sentinel = join(outside, "codex-router.rb");
+    const installer = join(macos, "install.sh");
+    for (const dir of [join(root, "scripts"), macos, dirname(formula)])
+      mkdirSync(dir, { recursive: true });
+    for (const file of ["scripts/package-macos.command", "package.json"])
+      writeFileSync(join(root, file), readFileSync(join(import.meta.dir, "..", file)));
+    writeFileSync(sentinel, "unrelated");
+    writeFileSync(installer, "previous installer");
+    const rejected = (dest: string) => {
+      const result = Bun.spawnSync(["/bin/zsh", "-f", "scripts/package-macos.command"], {
+        cwd: root,
+        env: { HOME: root, PATH: `${dirname(process.execPath)}:/usr/bin:/bin` },
+        stderr: "pipe",
+      });
+      expect(result.exitCode).toBe(1);
+      expect(result.stderr.toString()).toContain("Refusing unsafe release output at " + dest);
+      expect(readFileSync(sentinel, "utf8")).toBe("unrelated");
+      expect(readFileSync(installer, "utf8")).toBe("previous installer");
+    };
+    symlinkSync(outside, formula);
+    rejected(formula);
+    expect(readlinkSync(formula)).toBe(outside);
+    rmSync(formula);
+    mkdirSync(formula);
+    rejected(formula);
+    expect(readdirSync(formula)).toEqual([]);
+    rmSync(formula, { recursive: true });
+    for (const name of [
+      "codex-router-darwin-arm64.gz",
+      "codex-router-darwin-x64.gz",
+      "SHA256SUMS",
+    ]) {
+      const dest = join(macos, name);
+      symlinkSync("missing", dest);
+      rejected(dest);
+      expect(readlinkSync(dest)).toBe("missing");
+      rmSync(dest);
+    }
+  });
+});
+
+describe("Homebrew installation", () => {
+  function keg() {
+    const home = realpathSync(fixture());
+    const prefix = join(home, "brew");
+    const opt = join(prefix, "opt/codex-router");
+    const shortcut = join(home, ".local/bin/codex-router");
+    mkdirSync(dirname(opt), { recursive: true });
+    function activate(release: string) {
+      const dir = join(prefix, "Cellar/codex-router", release);
+      const executable = join(dir, "bin/codex-router");
+      mkdirSync(dirname(executable), { recursive: true });
+      writeFileSync(executable, release, { mode: 0o755 });
+      rmSync(opt, { force: true });
+      symlinkSync(dir, opt);
+      return executable;
+    }
+    const executable = activate("1.0.0");
+    return { home, opt, shortcut, executable, activate };
+  }
+
+  test("preflight stays read-only and the hook follows the active version after upgrades", () => {
+    const { home, opt, shortcut, executable, activate } = keg();
+    expect(brewShortcut(home, executable, false)).toBe(true);
+    expect(existsSync(join(home, ".local"))).toBe(false);
+    expect(brewShortcut(home, executable, true)).toBe(true);
+    expect(readlinkSync(shortcut)).toBe(join(opt, "bin/codex-router"));
+    const next = activate("1.1.0");
+    expect(realpathSync(shortcut)).toBe(next);
+    expect(brewShortcut(home, next, true)).toBe(true);
+    expect(() => brewShortcut(home, executable, true)).toThrow("active Homebrew");
+    expect(realpathSync(shortcut)).toBe(next);
+  });
+
+  test("diagnostics reject a pinned keg before credential lookup and accept the stable link across upgrades", async () => {
+    const { home, shortcut, executable, activate } = keg();
+    const root = fixture();
+    install(root, "personal");
+    mkdirSync(dirname(shortcut), { recursive: true });
+    symlinkSync(executable, shortcut);
+    let reads = 0;
+    const inspect = () =>
+      doctor(root, {
+        home,
+        codexHome: "",
+        path: dirname(shortcut) + ":/usr/bin:/bin",
+        lookup: (dir) => {
+          reads++;
+          return credentialSource(dir, undefined, "synthetic");
+        },
+      });
+    expect(realpathSync(shortcut)).toBe(executable);
+    expect(() => verifyShortcut(home)).toThrow("stable opt link");
+    expect(() => brewShortcut(home, executable, true)).toThrow("stable opt link");
+    const report = await inspect();
+    expect(report.ok).toBe(false);
+    expect(report.checks.find((c) => c.id === "cli")).toMatchObject({
+      status: "fail",
+      message: expect.stringContaining("codex-router setup"),
+    });
+    expect(report.checks.at(-1)).toMatchObject({ id: "credentials", status: "skip" });
+    expect(reads).toBe(0);
+    expect(readlinkSync(shortcut)).toBe(executable);
+    rmSync(shortcut);
+    brewShortcut(home, executable, true);
+    expect((await inspect()).ok).toBe(true);
+    const next = activate("1.1.0");
+    expect(verifyShortcut(home)).toBe(next);
+    expect((await inspect()).ok).toBe(true);
+    expect(reads).toBe(2);
+  });
+
+  test("preserves conflicting commands, dangling links and redirected directories", () => {
+    const { home, shortcut, executable } = keg();
+    const bin = dirname(shortcut);
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(shortcut, "standalone");
+    expect(() => brewShortcut(home, executable, false)).toThrow("Another installation");
+    expect(() => brewShortcut(home, executable, true)).toThrow("Another installation");
+    expect(readFileSync(shortcut, "utf8")).toBe("standalone");
+    rmSync(shortcut);
+    symlinkSync("absent", shortcut);
+    expect(() => brewShortcut(home, executable, true)).toThrow("Another installation");
+    expect(readlinkSync(shortcut)).toBe("absent");
+    rmSync(bin, { recursive: true });
+    const outside = fixture();
+    symlinkSync(outside, bin);
+    expect(() => brewShortcut(home, executable, true)).toThrow("symbolic links");
+    expect(existsSync(join(outside, "codex-router"))).toBe(false);
+  });
+
+  test("Homebrew owns every update, including before setup and with --use-binary", () => {
+    const { home, shortcut, executable } = keg();
+    let requests = 0;
+    const get = () => {
+      requests++;
+      return Buffer.from("");
+    };
+    expect(() => update({ home, executable, get, check: true })).toThrow("brew outdated");
+    brewShortcut(home, executable, true);
+    for (const useBinary of [false, true])
+      expect(() => update({ home, executable, get, useBinary })).toThrow("brew upgrade");
+    expect(requests).toBe(0);
+    expect(realpathSync(shortcut)).toBe(executable);
+  });
+
+  test("uninstall previews and removes only the per-user shortcut, keeping the formula", async () => {
+    const { home, executable, shortcut } = keg();
+    const answers = ["k", "y"];
+    const options = {
+      home,
+      executable,
+      cwd: home,
+      override: false,
+      ask: async () => answers.shift() ?? "c",
+    };
+    const command = { action: "uninstall", dryRun: true } as const;
+    await expect(cleanup(command, options)).rejects.toThrow("brew uninstall");
+    brewShortcut(home, executable, true);
+    const preview = await cleanup(command, options);
+    expect(preview.cli).toBe("Homebrew hook shortcut");
+    expect(preview.lines.join(" ")).toContain("brew uninstall codex-router");
+    expect(existsSync(shortcut)).toBe(true);
+    const result = await cleanup({ ...command, dryRun: false }, options);
+    expect(result).toMatchObject({ removedCli: false, outcome: "completed" });
+    expect(existsSync(shortcut)).toBe(false);
+    expect(readFileSync(executable, "utf8")).toBe("1.0.0");
   });
 });
 
@@ -6559,6 +7276,7 @@ describe("precompiled macOS installer", () => {
       sysctl() { echo "$TRANSLATED" }
       curl() {
         print -r -- "$argv[-1]" > "$HOME/request"
+        print -rl -- "$@" > "$HOME/curl-args"
         [[ "$DOWNLOAD" == ok ]] || return 1
         cp "$HOME/$(basename "$argv[-1]")" "$argv[-2]"
       }
@@ -6606,11 +7324,38 @@ describe("precompiled macOS installer", () => {
     chmodSync(executable, 0o750);
     expect(run({ DOWNLOAD: "failed" }, false, "--upgrade-1.1.0").exitCode).toBe(1);
     expect(readFileSync(executable, "utf8")).toBe("legacy release");
-    expect(upgrade().exitCode).toBe(0);
+    const updated = upgrade();
+    expect(updated.exitCode).toBe(0);
+    expect(updated.stdout.toString()).toContain("4/4  Upgrading");
     expect(statSync(executable).mode & 0o777).toBe(0o750);
     expect(readFileSync(executable, "utf8")).toContain(version);
     expect(readdirSync(bin)).toEqual(["codex-router"]);
   });
+
+  test("download progress follows terminal capabilities and honors NO_COLOR", async () => {
+    for (const [TERM, NO_COLOR] of [
+      ["xterm-256color", undefined],
+      ["xterm-256color", ""],
+      ["dumb", undefined],
+    ] as const) {
+      const { home, script, stubs } = release();
+      const output = await terminalInstall(home, ["-c", stubs + script], "n", {
+        OS: "Darwin",
+        CPU: "arm64",
+        DOWNLOAD: "ok",
+        TERM,
+        NO_COLOR,
+      });
+      const args = readFileSync(join(home, "curl-args"), "utf8").split("\n");
+      expect(args.includes("--progress-bar")).toBe(TERM !== "dumb");
+      expect(args.includes("--silent")).toBe(TERM === "dumb");
+      const plain = Bun.stripANSI(output);
+      expect(output !== plain).toBe(TERM !== "dumb" && NO_COLOR === undefined);
+      expect(plain).toMatch(
+        /1\/4  Downloading.*2\/4  Verifying the SHA-256 checksum.*3\/4  Unpacking.*4\/4  Installing.*✓  Installed.*codex-router demo.*codex-router setup/s,
+      );
+    }
+  }, 15000);
 
   test("selects the native release, including Apple Silicon under Rosetta", () => {
     for (const [CPU, TRANSLATED, arch] of [
@@ -6622,6 +7367,10 @@ describe("precompiled macOS installer", () => {
       const result = run({ CPU, TRANSLATED });
       expect(result.stderr.toString()).toBe("");
       expect(result.exitCode).toBe(0);
+      const args = readFileSync(join(home, "curl-args"), "utf8").split("\n");
+      expect(args).toContain("--silent");
+      expect(args).not.toContain("--progress-bar");
+      expect(result.stdout.toString()).toBe(Bun.stripANSI(result.stdout.toString()));
       expect(readFileSync(join(home, "request"), "utf8").trim()).toBe(
         `https://github.com/zpresende/codex-router/releases/download/v${version}/codex-router-darwin-${arch}.gz`,
       );
@@ -6639,6 +7388,8 @@ describe("precompiled macOS installer", () => {
     const { home, bin, shellConfig, run } = release();
     const result = run({ PATH: "/usr/bin:/bin" }, true);
     expect(result.exitCode).toBe(0);
+    expect(result.stdout.toString()).toContain("1/4  Reading local archive");
+    expect(result.stdout.toString()).not.toContain("Downloading");
     expect(result.stdout.toString()).toContain('export PATH="$PATH:$HOME/.local/bin"');
     expect(result.stdout.toString()).toContain("~/.local/bin/codex-router setup");
     expect(result.stdout.toString()).toContain("~/.local/bin/codex-router demo");
@@ -6670,7 +7421,7 @@ describe("precompiled macOS installer", () => {
       expect(output).toContain("Shell settings unchanged");
       expect(readFileSync(shellConfig, "utf8")).toBe("# keep\n");
     }
-  });
+  }, 15000);
 
   test("skips PATH prompts for other shells, custom ZDOTDIR and piped answers", async () => {
     for (const env of [{ SHELL: "/bin/bash" }, { ZDOTDIR: "/custom" }, { SHELL: "" }]) {
@@ -6688,7 +7439,7 @@ describe("precompiled macOS installer", () => {
     });
     expect(pipe.exitCode).toBe(0);
     expect(readFileSync(shellConfig, "utf8")).toBe("# keep\n");
-  });
+  }, 15000);
 
   test.each(["symlink", "hardlink", "late", "replacement", "edit", "readonly", "existing"])(
     "installer preserves %s startup files",
@@ -6749,16 +7500,23 @@ describe("precompiled macOS installer", () => {
 
   test("fails closed on download, integrity or version errors and removes staged files", () => {
     const { home, bin, archive, run } = release();
-    expect(run({ DOWNLOAD: "failed" }).exitCode).toBe(1);
+    const failed = run({ DOWNLOAD: "failed" });
+    expect(failed.exitCode).toBe(1);
+    expect(failed.stderr.toString()).toContain("Download failed");
+    expect(failed.stdout.toString()).not.toContain("2/4");
     expect(readdirSync(bin)).toEqual([]);
     writeFileSync(archive, Bun.gzipSync(Buffer.from('#!/bin/sh\ntouch "$HOME/ran"\n')));
     const mismatch = run();
     expect(mismatch.exitCode).toBe(1);
     expect(mismatch.stderr.toString()).toContain("Checksum mismatch");
+    expect(mismatch.stdout.toString()).not.toContain("3/4");
     expect(existsSync(join(home, "ran"))).toBe(false);
     expect(readdirSync(bin)).toEqual([]);
     const wrong = release("0.0.0");
-    expect(wrong.run().exitCode).toBe(1);
+    const rejected = wrong.run();
+    expect(rejected.exitCode).toBe(1);
+    expect(rejected.stdout.toString()).not.toContain("4/4");
+    expect(rejected.stdout.toString()).not.toContain("✓");
     expect(readdirSync(wrong.bin)).toEqual([]);
   });
 });

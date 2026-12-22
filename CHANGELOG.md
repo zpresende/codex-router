@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.0 — 2026-12-22
+
+Compare routing activity across two periods, explore five offline scenarios and follow an illustrated guide to verify your first worker.
+
+### Upgrading from 1.3.0
+
+Run `codex-router update` for the standalone macOS CLI. For a source installation, [rebuild the linked checkout](docs/reference.md#build-from-source) with the 1.4.0 source. Existing Personal and Team installations pick up the revised coordinator instructions automatically. Your project files, keys and history stay in place. You can skip setup.
+
+Check that `codex-router --version` prints `1.4.0`, then run `codex-router doctor` in an enabled project.
+
+### Installation and first run
+
+- Both installers show progress by stage. Interactive downloads show a progress bar, and source builds summarize passing tests while keeping failures visible. Redirected logs retain the full test output.
+- `codex-router setup` explains [Decisions costs and data sharing](docs/reference.md#costs-and-spending-limits) before key selection and recommends Personal mode for a first try when available.
+- `codex-router demo` adds [four scenarios](docs/reference.md#offline-demo) to the original five-turn chat. Compare direct and routed runs of two coding sessions, explore controlled retry cases or see how to recover from a simulated access error.
+- `codex-router verify` separates blockers from warnings in the terminal and JSON. The [illustrated walkthrough](docs/reference.md#visual-walkthrough) shows how to check hook approval, worker selection and completion.
+
+### Usage and worker handoff
+
+- `codex-router stats --compare` compares the last seven days with the preceding seven. Use `--days N` to change both periods. The [report](docs/reference.md#compare-recorded-usage) separates prompt selections, manual checks, retries and observed worker activity. It shows estimated Decisions costs and token coverage. [Personal subscription savings remain unknown](docs/usage-reporting.md).
+- The revised instructions ask the coordinator to delegate first and check the worker’s evidence without repeating completed work. In a [four-turn Team trial](docs/coordinator-latency.md) on the 1.3.0 development checkout, the worker started 1.32 seconds sooner on average. Total turn time improved in only one of the two pairs.
+- Benchmarks now [measure dispatch, worker activity and final reporting](docs/evaluation.md#measuring-the-handoff). Automatic session replay rejects a Decisions request that took longer than the recorded dispatch interval.
+
+### Compatibility and packaging
+
+- The [Codex engine bundled with ChatGPT desktop](docs/desktop.md) ran Team and Personal workers in controlled tests with fixed Decisions responses. The desktop interface and live classification through the app remain unverified.
+- Release packaging generates a [Homebrew formula](docs/reference.md#homebrew) from the same verified macOS archives and rejects unsafe output paths. The CLI checks that Homebrew shortcuts follow upgrades. The public tap is pending publication. Use the standalone installer for now.
+
 ## 1.3.0 — 2026-12-22
 
 You can now try routing offline, keep existing Codex hooks and verify your first routed prompt. New terminal commands help you explore routing history, forget saved keys and uninstall the CLI.

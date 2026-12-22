@@ -12,7 +12,14 @@ import {
   type RoutingConfig,
 } from "../src/decision";
 import { checkWorker, projectPaths, routingConfig } from "../src/project";
-import { compare, configureBenchmark, evidence, participant } from "./benchmark";
+import {
+  compare,
+  configureBenchmark,
+  evidence,
+  handoffSchema,
+  validHandoff,
+  participant,
+} from "./benchmark";
 import { withGrader } from "./coding";
 import { inProject, runTrial, withServer, type Conversation } from "./outcomes";
 import { checkSessions, schedule, sessionCase, steps, tasks } from "./session-cases";
@@ -31,12 +38,14 @@ const row = z
     step: z.union([z.literal(1), z.literal(2), z.literal(3)]),
     arm: z.enum(["direct", "routed"]),
     turnMs: z.int().positive(),
+    handoff: handoffSchema.optional(),
     correct: z.int().nonnegative(),
     checks: z.int().positive(),
     retries: z.int().min(0).max(1),
     participants: z.array(participant),
     decision: selection.nullable(),
   })
+  .refine(validHandoff)
   .refine((r) => {
     if (r.checks !== sessionCase(r.task, r.step).cases.length || r.correct > r.checks) return false;
     const [main, first, retry] = r.participants;
@@ -49,7 +58,7 @@ const row = z
       );
     return (
       !!r.decision &&
-      r.decision.latencyMs <= r.turnMs &&
+      r.decision.latencyMs <= (r.handoff?.dispatchMs ?? r.turnMs) &&
       main?.profile === "routed_sol_low" &&
       first?.profile === r.decision.profile &&
       r.participants.length === 2 + r.retries &&

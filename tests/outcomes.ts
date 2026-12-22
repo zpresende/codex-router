@@ -163,9 +163,9 @@ const started = z.object({
 type SendRpc = (method: string, params: object, id?: number) => void;
 export type TrialObserver = {
   routed: boolean;
-  onItem: (item: Record<string, unknown>, sender: string) => void;
+  onItem: (item: Record<string, unknown>, sender: string, elapsedMs: number) => void;
   pending: () => boolean;
-  onComplete: (thread: string, turn: string) => void;
+  onComplete: (thread: string, turn: string, elapsedMs: number) => void;
 };
 
 // Do not expose app-server payloads or thread IDs in benchmark diagnostics.
@@ -348,7 +348,11 @@ export async function runTrial(
         if (m.method === "turn/completed") throw new CompletionError("conflict");
         if (m.method !== "item/completed" || m.params.turnId !== turnId) continue;
         // Freeze the answer, counters and timer. Only worker evidence can change.
-        observer?.onItem(z.record(z.string(), z.unknown()).parse(m.params.item), threadId);
+        observer?.onItem(
+          z.record(z.string(), z.unknown()).parse(m.params.item),
+          threadId,
+          Math.round(ended - start),
+        );
         if (!observer?.pending()) break;
         continue;
       }
@@ -356,7 +360,7 @@ export async function runTrial(
         z.object({ id: z.literal(turnId), status: z.literal("completed") }).parse(m.params.turn);
         if (!tokens || (!commands && !observer?.routed)) throw Error("Missing execution evidence");
         ended = performance.now();
-        observer?.onComplete(threadId, turnId);
+        observer?.onComplete(threadId, turnId, Math.round(ended - start));
         if (!observer?.pending()) break;
         continue;
       }
@@ -373,7 +377,7 @@ export async function runTrial(
           (item.type === "collabAgentToolCall" || item.type === "subAgentActivity")
         )
           throw Error();
-        observer?.onItem(item, threadId);
+        observer?.onItem(item, threadId, Math.round(performance.now() - start));
         if (
           item.type === "agentMessage" &&
           (item.phase === "final_answer" || item.phase === null)

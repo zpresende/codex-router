@@ -1,7 +1,9 @@
 import { statSync, unlinkSync } from "node:fs";
+import { join } from "node:path";
 import { prepareKeyRemoval, type RemovalStore } from "./credentials";
 import { RouterError } from "./decision";
 import { inspectExecutable } from "./executable";
+import { brewShortcut, brewTarget } from "./homebrew";
 import { checkoutIdentity, findProject, installationInfo, previewRemoval, remove } from "./project";
 import { ask, terminal } from "./terminal";
 
@@ -56,6 +58,14 @@ async function chooseKeys(prompt: typeof ask, uninstall: boolean, root: string |
 export async function cleanup(command: Command, options: Options) {
   const { cwd, home, executable, override, ask: prompt, store } = options;
   const uninstall = command.action === "uninstall";
+  const brew = uninstall && brewTarget(executable);
+  if (brew) {
+    brewShortcut(home, executable, false);
+    if (!statSync(join(home, ".local/bin/codex-router"), { throwIfNoEntry: false }))
+      throw new RouterError(
+        "No Homebrew hook shortcut found. Disable routing in each checkout before running brew uninstall codex-router.",
+      );
+  }
   const cli = uninstall ? inspectExecutable(home, executable) : undefined;
   const target = command.action === "key" && command.path ? command.path : cwd;
   const explicit = command.action === "key" && command.scope;
@@ -66,7 +76,11 @@ export async function cleanup(command: Command, options: Options) {
   const root = checkout?.root;
   const identity = checkout && checkoutIdentity(checkout);
   const plan = uninstall && root && installationInfo(root) ? previewRemoval(root) : undefined;
-  const cliKind = cli?.linked ? "source shortcut" : "standalone binary";
+  const cliKind = brew
+    ? "Homebrew hook shortcut"
+    : cli?.linked
+      ? "source shortcut"
+      : "standalone binary";
   const report = {
     action: command.action,
     root,
@@ -93,6 +107,7 @@ export async function cleanup(command: Command, options: Options) {
     }
     lines.push(
       `Remove the ${cliKind} at ~/.local/bin/codex-router.`,
+      ...(brew ? ["Homebrew keeps the CLI. Finish with brew uninstall codex-router."] : []),
       "Keep source files, shell settings, local history, follow-up data and backups.",
       "Other checkouts are not scanned. Run codex-router remove in every other enabled checkout first or its hooks will stop working.",
     );
@@ -139,7 +154,13 @@ export async function cleanup(command: Command, options: Options) {
   const answer = await prompt(
     [...lines, ...missing, ...changes].join("\n"),
     cli ? "Confirm uninstallation" : "Confirm key removal",
-    [cancel, [["y", "yes"], cli ? "Uninstall Codex Router" : "Remove saved key"]],
+    [
+      cancel,
+      [
+        ["y", "yes"],
+        brew ? "Remove hook shortcut" : cli ? "Uninstall Codex Router" : "Remove saved key",
+      ],
+    ],
   );
   if (answer !== "y") return cancelled;
 
@@ -169,8 +190,9 @@ export async function cleanup(command: Command, options: Options) {
     if (cli) {
       checkDisabled();
       unlinkSync(cli.dest);
-      report.removedCli = true;
+      report.removedCli = !brew;
       completed.push(`Removed the ${cliKind} from ~/.local/bin.`);
+      if (brew) completed.push("Run brew uninstall codex-router to remove the CLI.");
     }
   } catch (error) {
     throw new RouterError(

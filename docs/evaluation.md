@@ -1,14 +1,103 @@
 # Evaluating Codex Router
 
-[Quick start](../README.md#start) · [Build instructions](reference.md#installation-options) · [Routing calibration](final-calibration.md)
+[Quick start](../README.md#start) · [Build from source](reference.md#build-from-source) · [Offline checks](#offline-checks) · [Live run sizes](#live-run-sizes)
+
+## Choose a report
+
+| Question                                      | Report                                                                            | What the experiment covers                                                                  |
+| --------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
+| What happens when Decisions picks the worker? | [Automatic routing](session-benchmark.md)                                         | Two three-turn chats compared with direct Astra High, including follow-ups and coordination |
+| How does a fixed worker compare?              | [Fixed-route coding benchmark](coding-benchmark-strict.md)                        | Three coding tasks with a predetermined Sol Medium worker and no Decisions calls            |
+| How quickly does the worker start?            | [Coordinator handoff trial](coordinator-latency.md)                               | Four turns on the same task, comparing dispatch, waits and final reporting                  |
+| What works in Codex desktop?                  | [Desktop engine checks](desktop.md)                                               | Local hook discovery and two controlled worker turns in the bundled engine                  |
+| Did the selected workers actually run?        | [Delegation checks](delegation.md) and [five-turn chat](real-world-validation.md) | All ten profiles in controlled trials and a separate live development session               |
+| How well do the choices match the targets?    | [Routing calibration](final-calibration.md)                                       | Model and effort agreement on synthetic prompts                                             |
+| Which profiles solved the same task?          | [Worker outcomes](worker-outcomes.md)                                             | Direct trials with fixed answer keys                                                        |
+| Can history show personal savings?            | [Usage reporting](usage-reporting.md)                                             | How much worker-only estimates miss and what project history can show                       |
+| Where does routing time go?                   | [Hook latency](hook-latency.md)                                                   | Startup and local processing costs                                                          |
+
+## Replay saved results
+
+From the repository root with [Bun and dependencies installed](reference.md#build-from-source), run any of these commands offline. They use no API credits or ChatGPT turns.
+
+```sh
+# Automatic routing across two development sessions
+bun --no-env-file tests/sessions.ts --replay < docs/session-benchmark.jsonl
+
+# Fixed-route comparison with the strict JavaScript grader
+bun --no-env-file tests/benchmark.ts --replay coding < docs/coding-benchmark-strict.jsonl
+
+# Original four-turn subscription pilot
+bun --no-env-file tests/benchmark.ts --offline
+```
+
+Replay recalculates summaries from saved measurements. It cannot verify the original execution or grade discarded answers again. Compare correctness and elapsed time alongside [estimated Standard credits](subscription-pilot.md#how-to-reproduce-the-estimate). The estimates use reported token counts and frozen rates. Actual quota consumption and billing can differ. The automatic benchmark reports Decisions API costs separately.
 
 ## Offline checks
 
-Run `bun run check` for TypeScript, Oxlint, Oxfmt and offline tests. Run `bun run fmt` to format. Mocked requests exercise all ten routes, invalid answers, escalation, isolated installation, safe removal and metrics. The tests do not spend API credits. A normal networked Bun install can generate a lockfile from the pinned direct dependencies.
+Run these checks before any new trials. The coding and session fixtures require macOS and Apple Command Line Tools for the JavaScriptCore grader.
+
+```sh
+bun run check
+bun --no-env-file tests/evaluate.ts --offline
+bun --no-env-file tests/benchmark.ts --offline coding
+bun --no-env-file tests/sessions.ts --offline
+```
+
+`bun run check` runs TypeScript, Oxlint, Oxfmt in check mode and offline tests. The other commands check routing coverage, the 24 fixed-route cases and the cumulative session checks, respectively. Use `bun run fmt` to apply formatting changes.
+
+## Live run sizes
+
+Each row describes one separate run. Get explicit authorization before spending subscription turns or API credits. For Decisions, confirm [available credits](https://platform.openai.com/settings/organization/billing/credit-grants) for the key's organization first. Use disposable projects and synthetic inputs.
+
+| Experiment                                         | ChatGPT turns | Decisions requests |
+| -------------------------------------------------- | ------------: | -----------------: |
+| [Automatic sessions](#live-session-comparison)     |            12 |                  6 |
+| [Routing pilot](#live-evaluation)                  |             0 |                  4 |
+| [Follow-up continuity](#live-evaluation)           |             0 |                  8 |
+| [Core classification](#live-evaluation)            |             0 |                 24 |
+| [Full classification](#live-evaluation)            |             0 |          Up to 110 |
+| [Worker tuning](#measuring-worker-outcomes)        |             2 |                  0 |
+| [Worker convergence](#measuring-worker-outcomes)   |             4 |                  0 |
+| [Worker diagnosis](#measuring-worker-outcomes)     |             6 |                  0 |
+| [Worker schedules](#measuring-worker-outcomes)     |             6 |                  0 |
+| [Fixed-route pilot](#comparing-subscription-usage) |             4 |                  0 |
+| [Fixed-route coding](#coding-benchmark)            |            12 |                  0 |
+
+A routed turn includes coordination and worker activity. The comparison suites allow at most one stronger worker per routed turn for unresolved complexity. An incomplete turn can still consume capacity.
+
+## Automatic routing across development sessions
+
+The [22 December 2026 run](session-benchmark.md) on the 1.2.0 development checkout passed 73/73 checks per approach. Routing used 12.3% fewer estimated Standard credits and took 47.6 seconds longer per turn on average. All six selections were Sol High.
+
+This comparison asks whether automatic selection and handoffs preserve working behavior as requirements change. The [fixed-route coding benchmark](#coding-benchmark) isolates delegation overhead. This separate experiment includes Decisions latency and allows the selected profile to change every turn.
+
+| Three-turn chat   | First request                          | Follow-up                                          | Final change                                       | Checks per turn |
+| ----------------- | -------------------------------------- | -------------------------------------------------- | -------------------------------------------------- | --------------- |
+| Activity feed     | Repair pagination with tied timestamps | Hide archived rows unless requested                | Cap page size while retaining cursor behavior      | 8, 12, 16       |
+| Rollout dashboard | Resolve replayed deployment events     | Support a new input format and optional tombstones | Filter winning statuses while keeping both formats | 8, 12, 17       |
+
+Run `bun --no-env-file tests/sessions.ts --offline` first. The [frozen cases](../tests/session-cases.ts) use the strict JavaScriptCore grader. Each reference solution must pass every check, and the previous implementation must fail at least one newly required check. The 73 checks per approach include repeated regression cases. Offline checks use no credentials, workers or network.
+
+### Live session comparison
+
+Obtain explicit approval for **12 ChatGPT subscription turns and six billable Decisions requests** and confirm available API credits before running this command. A routed turn may include one additional worker for unresolved complexity. The runner stops on missing evidence. Don't restart a partial run without a new budget.
+
+```sh
+bun --no-env-file tests/sessions.ts --workers --credits-checked > session-results.jsonl
+```
+
+- Run the activity feed directly with Astra High, then automatically with Sol Low coordinating. Reverse the order for the rollout dashboard. Each approach starts in a fresh disposable project and keeps one ephemeral conversation through its two follow-ups. The shell can read the original fixture. Each answer supplies the complete replacement function body. Earlier changes carry over through the conversation. The runner never writes or executes a candidate in the project.
+- A temporary submission hook forwards the event through a private Unix socket to the benchmark process. Only the exact expected synthetic prompt from the current checkout and chat can trigger Decisions once. The normal submission handler uses follow-up hints and empty project notes. The benchmark process holds the Decisions key. Each first selection is live. A complexity retry uses a fixed Astra Max ceiling without a second classification. Astra Max cannot escalate.
+- Compare the actual worker model, effort, role, completion and usage with the selection. Each turn must start a fresh worker. Subtract earlier cumulative usage before reconciling coordinator or direct counts against request observations. Include coordinator, worker and any retry in estimated Standard credits. Report estimated Decisions USD separately, with input-token coverage. Actual quota consumption and billing may differ.
+- Timings include the submission hook, model requests, tools and delegation. They exclude fixture setup, credential lookup, server startup, grading and any wait for delayed completion evidence. The test hook runs inside the benchmark process, so this does not measure normal CLI cold starts.
+- Replay completed measurements with `bun --no-env-file tests/sessions.ts --replay < session-results.jsonl`. Replay checks all 12 rows, their order, available profiles, hint continuity and check counts. It recomputes summaries and suppresses overall savings if any turn failed a check. It cannot independently verify the original execution.
+
+This is a small comparison of cumulative code changes in read-only chats. It does not measure workspace editing, the independent effect of follow-up hints, production retry selection or typical savings across projects.
 
 ## Evaluating routing
 
-Run `bun --no-env-file tests/evaluate.ts --offline` to validate the [synthetic cases](../tests/cases.ts) and see target counts without a key. This checks coverage and request construction. Actual classification quality requires live responses.
+The [synthetic cases](../tests/cases.ts) have targets chosen in advance. The offline checks cover request construction and target counts. Measuring agreement requires live responses.
 
 ### Live evaluation
 
@@ -43,11 +132,26 @@ The JSON lines contain profile, counts, turn duration and token usage. The runne
 
 ## Comparing subscription usage
 
-Run `bun --no-env-file tests/benchmark.ts --offline` to reproduce the [four-turn pilot](subscription-pilot.md) from saved scores, timings and token counts. This uses a fixed Standard rate card and accounts for the coordinator and every worker attempt. Compare both correctness and latency before interpreting the estimate. The router's normal stats cannot measure quota savings.
+The [four-turn pilot](subscription-pilot.md) uses a fixed Standard rate card and accounts for the coordinator and every worker attempt. [Replay the saved measurements](#replay-saved-results) before running a new comparison. Compare both correctness and latency before interpreting the estimate. The router's normal stats cannot measure quota savings.
 
 Only with explicit authorization, run `bun --no-env-file tests/benchmark.ts --workers` to spend ChatGPT subscription capacity on four new turns. This requires file-based ChatGPT sign-in and was tested with Codex CLI 0.179.0. It uses no Decisions API key. It runs the tuning task in direct, routed, routed, direct order. The baseline uses Astra High. The Sol Low coordinator receives a fixed Sol Medium selection and may request one Astra High retry for unresolved complexity. The runner trusts only the temporary benchmark hooks in a disposable Codex home. Each direct turn has a three-minute timeout and each routed turn has six minutes.
 
 The first four JSON lines contain per-turn measurements. The final line compares mean time and estimated Standard credits per turn. Coordinator credits, retry credits and token counts are totals across each pair. A wrong answer suppresses the savings percentage. Missing execution evidence stops the benchmark. Keep the approved run size fixed even if a turn fails.
+
+### Measuring the handoff
+
+The fixed-route and automatic benchmarks record a `handoff` object on new routed turns. These times use the runner’s clock and describe when it observed events. They include client, tool and network delays. They cannot isolate model inference time.
+
+| Field            | Interval or count                                                                                                                                         |
+| ---------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `dispatchMs`     | Turn submission to the first verified worker start. Includes the submission hook and, in automatic sessions, Decisions latency.                           |
+| `workerWindowMs` | First start to the first confirmed completion of all required work. Includes follow-up verification, any escalation and overlapping coordinator activity. |
+| `finalizeMs`     | Last required completion to the end of the coordinator’s turn.                                                                                            |
+| `waits`          | Completed coordinator wait calls before the turn ended, including waits that returned while a worker was still running.                                   |
+
+The three intervals sum to `turnMs`. If completion evidence first arrives after the coordinator finishes, `workerWindowMs` and `finalizeMs` are both `null`. The summary reports `measured` turns with dispatch timing and `complete` turns with all three intervals. Only complete turns contribute to the last two means. Historical rows and direct turns have no handoff measurements.
+
+Automatic sessions reject a Decisions latency longer than `dispatchMs`, including when completion evidence arrives late. For historical rows without dispatch timing, replay checks latency against the full turn instead.
 
 ### Verifying worker completion
 
@@ -57,7 +161,7 @@ When the coordinator finishes, the runner fixes the answer, token totals and ela
 
 ### Coding benchmark
 
-The [22 December 2026 run with strict JavaScript checks](coding-benchmark-strict.md) verified all 12 turns and passed all 96 checks. With the route fixed, routing used 28.2% fewer estimated Standard credits and took 35.1 seconds longer per turn on average.
+The [22 December 2026 run with strict JavaScript checks](coding-benchmark-strict.md) on the 1.1.0 development checkout verified all 12 turns and passed all 96 checks. With the route fixed, routing used 28.2% fewer estimated Standard credits and took 35.1 seconds longer per turn on average.
 
 Run `bun --no-env-file tests/benchmark.ts --offline coding` to check the fixtures without signing in or starting Codex. The runner verifies that the [reference implementations](../tests/coding-keys.ts) pass all 24 cases and that every starting implementation fails at least one. This requires macOS and Apple Command Line Tools.
 
@@ -85,33 +189,4 @@ To recalculate a saved run without using Codex, run `bun --no-env-file tests/ben
 
 Compare the per-task results before the aggregate. Overall savings use the ratio of mean estimated credits across all six turns per approach, including coordinator and retry usage. Any failed turn suppresses the savings percentage for that task and the suite. A partial run has no comparison. These fixed routes do not measure how often Decisions would choose Sol Medium or how much subscription quota was actually consumed.
 
-[Codex hooks](https://learn.chatgpt.com/docs/hooks) · [Custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents)
-
-## Automatic routing across development sessions
-
-The [22 December 2026 run](session-benchmark.md) passed 73/73 checks per approach. Routing used 12.3% fewer estimated Standard credits and took 47.6 seconds longer per turn on average. All six selections were Sol High.
-
-This comparison asks whether automatic selection and handoffs preserve working behavior as requirements change. The [fixed-route coding benchmark](#coding-benchmark) isolates delegation overhead. This separate experiment includes Decisions latency and allows the selected profile to change every turn.
-
-| Three-turn chat   | First request                          | Follow-up                                          | Final change                                       | Checks per turn |
-| ----------------- | -------------------------------------- | -------------------------------------------------- | -------------------------------------------------- | --------------- |
-| Activity feed     | Repair pagination with tied timestamps | Hide archived rows unless requested                | Cap page size while retaining cursor behavior      | 8, 12, 16       |
-| Rollout dashboard | Resolve replayed deployment events     | Support a new input format and optional tombstones | Filter winning statuses while keeping both formats | 8, 12, 17       |
-
-Run `bun --no-env-file tests/sessions.ts --offline` first. The [frozen cases](../tests/session-cases.ts) use the strict JavaScriptCore grader. Each reference solution must pass every check, and the previous implementation must fail at least one newly required check. The 73 checks per approach include repeated regression cases. Offline checks use no credentials, workers or network.
-
-### Live session comparison
-
-Obtain explicit approval for **12 ChatGPT subscription turns and six billable Decisions requests** and confirm available API credits before running this command. A routed turn may include one additional worker for unresolved complexity. The runner stops on missing evidence. Don't restart a partial run without a new budget.
-
-```sh
-bun --no-env-file tests/sessions.ts --workers --credits-checked > session-results.jsonl
-```
-
-- Run the activity feed directly with Astra High, then automatically with Sol Low coordinating. Reverse the order for the rollout dashboard. Each approach starts in a fresh disposable project and keeps one ephemeral conversation through its two follow-ups. The shell can read the original fixture. Each answer supplies the complete replacement function body. Earlier changes carry over through the conversation. The runner never writes or executes a candidate in the project.
-- A temporary submission hook forwards the event through a private Unix socket to the benchmark process. Only the exact expected synthetic prompt from the current checkout and chat can trigger Decisions once. The normal submission handler uses follow-up hints and empty project notes. The benchmark process holds the Decisions key. Each first selection is live. A complexity retry uses a fixed Astra Max ceiling without a second classification. Astra Max cannot escalate.
-- Compare the actual worker model, effort, role, completion and usage with the selection. Each turn must start a fresh worker. Subtract earlier cumulative usage before reconciling coordinator or direct counts against request observations. Include coordinator, worker and any retry in estimated Standard credits. Report estimated Decisions USD separately, with input-token coverage. Actual quota consumption and billing may differ.
-- Timings include the submission hook, model requests, tools and delegation. They exclude fixture setup, credential lookup, server startup, grading and any wait for delayed completion evidence. The test hook runs inside the benchmark process, so this does not measure normal CLI cold starts.
-- Replay completed measurements with `bun --no-env-file tests/sessions.ts --replay < session-results.jsonl`. Replay checks all 12 rows, their order, available profiles, hint continuity and check counts. It recomputes summaries and suppresses overall savings if any turn failed a check. It cannot independently verify the original execution.
-
-This is a small comparison of cumulative code changes in read-only chats. It does not measure workspace editing, the independent effect of follow-up hints, production retry selection or typical savings across projects.
+[Back to reports](#choose-a-report) · [Codex hooks](https://learn.chatgpt.com/docs/hooks) · [Custom agents](https://learn.chatgpt.com/docs/agent-configuration/subagents)

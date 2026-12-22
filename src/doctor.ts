@@ -64,7 +64,7 @@ export async function doctor(target: string, options: Options = {}) {
     "cli",
     () => verifyShortcut(options.home),
     "Executable found at ~/.local/bin/codex-router.",
-    "Check file permissions. Reinstall the CLI or relink the built checkout.",
+    "For Homebrew, run codex-router setup here. Otherwise check permissions, reinstall the CLI or relink the built checkout.",
   );
   const command = which("codex-router");
   if (shortcut) {
@@ -95,7 +95,7 @@ export async function doctor(target: string, options: Options = {}) {
       "codex",
       "warn",
       "Codex CLI is missing from PATH.",
-      "Check your Codex installation and shell PATH.",
+      "Run command -v codex in the terminal you use for Codex. If it prints nothing, install the Codex CLI or fix PATH.",
     );
   else report("codex", "pass", "Codex CLI found on PATH.");
 

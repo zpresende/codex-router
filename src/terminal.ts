@@ -4,7 +4,7 @@ import type { SettingsAction } from "./project";
 import type { Key } from "node:readline";
 import { version } from "../package.json";
 import { estimatedStandardUsd, profileLabel, RouterError } from "./decision";
-import { formatStats, type StatsReport, type StatsView } from "./stats";
+import { formatComparison, formatStats, type StatsReport, type StatsView } from "./stats";
 
 // Style terminal output only. The CLI's JSON and all hook responses bypass this layer.
 export function terminal(stream: Pick<NodeJS.WriteStream, "isTTY" | "columns">) {
@@ -176,7 +176,7 @@ export function help() {
     paragraph("Automatically choose a model and reasoning effort for each task."),
     "",
     "  " + bold("Get started"),
-    row("demo [--json]", "Replay a real session offline without an API key"),
+    row("demo [--json]", "Explore offline scenarios without an API key"),
     row("setup [path]", "Choose an API key and optionally enable routing"),
     row("setup --shared", "Set the default API key for your projects"),
     row("verify [--json] [path]", "Walk through your first routed prompt"),
@@ -195,6 +195,10 @@ export function help() {
     row("history on|off [path]", "Start or stop local history"),
     row("execution on|off [path]", "Add or remove the worker activity hook"),
     row("stats [--days N] [--json] [path]", "Review selections and Decisions usage"),
+    row(
+      "stats --compare [--days N] [--json] [path]",
+      "Compare recorded usage with the prior period",
+    ),
     row("stats --interactive [path]", "Explore time ranges and worker activity"),
     "",
     "  " + bold("Test routing"),
@@ -376,6 +380,7 @@ export function formatResult(result: Result, forceJson = false) {
       "",
     ].join("\n");
   }
+  if ("subscriptionSavings" in result) return formatComparison(result, terminal(process.stdout));
   if ("totals" in result) return formatStats(result, terminal(process.stdout));
   const mode = (value: "personal" | "team", ignored: string[]) => [
     field(

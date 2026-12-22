@@ -12,6 +12,7 @@ export async function runVerify(target: string, json: boolean) {
   const { header, paragraph, bold, success, next, error } = terminal(process.stdout);
   if (interactive) {
     console.log(header("First-run verification"));
+    console.log("  " + bold("1  Check the project locally"));
     console.log(
       paragraph(
         "Checking project files and the local key source. macOS may ask for Keychain access.",
@@ -19,17 +20,29 @@ export async function runVerify(target: string, json: boolean) {
     );
   }
   const local = await doctor(target);
+  const blockers = local.checks.filter((check) => check.status === "fail");
+  const warnings = local.checks.filter((check) => check.status === "warn");
+  const summary = {
+    status: !local.ok ? "blocked" : warnings.length ? "warning" : "passed",
+    blockers: blockers.length,
+    warnings: warnings.length,
+  };
+  const retry = "Fix the local checks, then run codex-router verify again.";
+  const review = "Review the warnings before trying a prompt in Codex.";
+  const warningCount = `${warnings.length} warning${warnings.length === 1 ? "" : "s"}`;
   if (!interactive) {
     console.log(
       JSON.stringify(
         {
           local,
+          summary,
           hookApproval: "unchecked",
           selection: null,
           workerExecution: "unchecked",
-          next: local.ok
-            ? "Run codex-router verify in a terminal in this project."
-            : "Resolve the failed local checks first.",
+          next: !local.ok
+            ? retry
+            : (warnings.length ? review + " " : "") +
+              "Run codex-router verify in a terminal in this project.",
         },
         null,
         2,
@@ -40,14 +53,29 @@ export async function runVerify(target: string, json: boolean) {
   }
 
   if (local.root) console.log(paragraph(JSON.stringify(local.root)));
-  for (const check of local.checks) {
-    if (check.status === "fail") console.log(error(check.message));
-    else if (check.status === "warn") console.log(paragraph("!  " + check.message));
-    else continue;
-    if (check.fix) console.log(paragraph(check.fix));
+  console.log();
+  if (summary.status === "passed") console.log(success("Local checks passed."));
+  else {
+    const counts = [
+      blockers.length && `${blockers.length} blocker${blockers.length === 1 ? "" : "s"}`,
+      warnings.length && warningCount,
+    ].filter(Boolean);
+    console.log(
+      "  " + bold([local.ok ? "Local checks" : "Verification blocked", ...counts].join(" · ")),
+    );
+    for (const check of [...blockers, ...warnings]) {
+      console.log(
+        check.status === "fail" ? error(check.message) : paragraph("!  " + check.message),
+      );
+      if (check.fix) console.log(paragraph("→  " + check.fix));
+    }
   }
+  const credentials = local.checks.find((check) => check.id === "credentials");
+  if (credentials?.status === "skip") console.log(paragraph("Credential lookup skipped."));
+  if (credentials?.status === "pass") console.log(paragraph(credentials.message));
+  console.log(paragraph("No API request was sent."));
   if (!local.ok || !local.root) {
-    console.log(next("Fix the local checks, then run codex-router verify again."));
+    console.log(next(retry));
     process.exitCode = 1;
     return;
   }
@@ -67,25 +95,23 @@ export async function runVerify(target: string, json: boolean) {
   };
   console.log(
     [
-      "",
-      success("Local checks passed. No API request was sent."),
-      paragraph(local.checks.find((c) => c.id === "credentials")?.message ?? ""),
+      ...(warnings.length ? [paragraph(review)] : []),
       ...(local.credentialSource === "DECISIONS_API_KEY"
         ? [paragraph("Codex also needs DECISIONS_API_KEY in its environment.")]
         : []),
       "",
-      "  " + bold("1  Review the hook in Codex"),
+      "  " + bold("2  Review the hook in Codex"),
       paragraph(
-        "Sign in with ChatGPT and open this project. In /hooks, look for UserPromptSubmit in " +
+        "Keep this terminal open. In a second terminal, open Codex in the same checkout and sign in with ChatGPT. In /hooks, look for UserPromptSubmit in " +
           initial.hookPath +
           ".",
       ),
       "    " + command,
       paragraph(
-        "Approve only if you trust the project and command. Check that this command appears once. Start a new chat with Sol Low.",
+        "Check that the command appears once. Approve only if you trust the project and command. Start a fresh chat with /new, then use /model to select Sol Low.",
       ),
       "",
-      "  " + bold("2  Try one prompt"),
+      "  " + bold("3  Try one prompt"),
       paragraph(
         "Submitting the prompt in Codex uses your ChatGPT plan and sends the prompt and applicable notes to Decisions. Each request can use API credits. A retry adds one request.",
       ),
@@ -98,8 +124,8 @@ export async function runVerify(target: string, json: boolean) {
     ].join("\n"),
   );
   const choice = await ask(
-    "After reviewing the hook and checking credits, choose Show prompt. Use ↑/↓ and Return. The guide never submits the prompt.",
-    "Ready to continue?",
+    "Choose Show prompt only after reviewing the hook and checking credits. Use ↑/↓ and Return. The guide never submits the prompt.",
+    warnings.length ? `Ready to continue? · ${warningCount} to review` : "Ready to continue?",
     [
       [["q"], "Finish offline"],
       [["s"], "Show prompt"],
@@ -143,7 +169,7 @@ export async function runVerify(target: string, json: boolean) {
     );
     while (!result) {
       const action = await ask(
-        "Press Return after Codex replies. Checking again uses no credits.",
+        "After Codex replies, return here and press Return. Checking again uses no credits.",
         "Check this prompt",
         [
           [["c"], "Check result"],
@@ -185,9 +211,9 @@ export async function runVerify(target: string, json: boolean) {
       success("The submission hook selected " + profileLabel(role) + "."),
       paragraph(role.name + " · " + role.model + " · " + role.effort),
       "",
-      "  " + bold("3  Check the worker in Codex"),
+      "  " + bold("4  Check the worker in Codex"),
       paragraph(
-        "Open the subagent panel for this turn. Compare the worker, model and effort above. Check that the worker finished and returned 42. A selection alone cannot confirm execution.",
+        "Open /subagents in Codex and inspect the child task for this turn. Compare the worker, model and effort above. Check that the worker finished and returned 42. A selection alone cannot confirm execution.",
       ),
     ].join("\n"),
   );

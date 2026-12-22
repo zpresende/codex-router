@@ -66,33 +66,45 @@ install_router() {
   # Capture the quoted path now. The local variable goes out of scope on return.
   trap "/bin/rm -rf -- ${(q)stage}" EXIT
   asset="codex-router-darwin-$arch.gz"
-  print -r -- "Installing Codex Router $version for macOS ($arch)…"
+  router_feedback '◆' "Codex Router  ·  v$version  ·  macOS ($arch)"
+  print
   if [[ "$mode" == --local ]]; then
+    router_feedback '1/4' "Reading local archive $asset"
     [[ -f "$source_dir/$asset" && ! -L "$source_dir/$asset" ]] || fail "Place $asset next to install.sh."
-    cp "$source_dir/$asset" "$stage/router.gz"
+    cp "$source_dir/$asset" "$stage/router.gz" || fail "Could not copy the local archive."
   else
-    curl -qfsSL --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 10 --max-time 180 \
+    router_feedback '1/4' "Downloading $asset"
+    local progress=--silent
+    if router_terminal; then progress=--progress-bar; fi
+    curl -qfSL "$progress" --proto '=https' --proto-redir '=https' --retry 2 --connect-timeout 10 --max-time 180 \
       -o "$stage/router.gz" "https://github.com/zpresende/codex-router/releases/download/v$version/$asset" ||
       fail "Download failed. Check your connection and the v$version release."
   fi
-  digest=$(shasum -a 256 < "$stage/router.gz")
+  router_feedback '2/4' 'Verifying the SHA-256 checksum'
+  digest=$(shasum -a 256 < "$stage/router.gz") || fail "Could not read the archive checksum."
   [[ "${digest%% *}" == "$expected" ]] || fail "Checksum mismatch. Nothing was installed."
+  router_feedback '3/4' 'Unpacking and checking the CLI version'
   gzip -dc "$stage/router.gz" > "$stage/codex-router" || fail "Failed to unpack the download."
   chmod 700 "$stage/codex-router"
   local actual
   actual=$("$stage/codex-router" --version) && [[ "$actual" == "$version" ]] ||
     fail "The CLI failed its version check."
   if [[ "$mode" == --upgrade-1.1.0 ]]; then
+    router_feedback '4/4' 'Upgrading the standalone CLI from 1.1.0'
     check_legacy "$dest"
     chmod "$(stat -f %Lp "$dest")" "$stage/codex-router"
     /bin/mv -f "$stage/codex-router" "$dest"
-    print -r -- "Updated Codex Router from 1.1.0 to $version. For future releases, run codex-router update."
+    print
+    router_feedback '✓' "Updated Codex Router from 1.1.0 to $version."
+    router_feedback '→' 'For future releases, run codex-router update.'
     return
   fi
   # link(2) publishes the verified file without replacing a concurrent install.
+  router_feedback '4/4' 'Installing the CLI'
   /bin/link "$stage/codex-router" "$dest" || fail "Could not install at $dest."
 
-  print -r -- "Installed Codex Router $version at $dest"
+  print
+  router_feedback '✓' "Installed Codex Router $version at ~/.local/bin/codex-router"
   router_next_steps "$on_path"
 }
 

@@ -20,6 +20,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
+import { brewShortcut, checkBrewLink } from "./homebrew";
 import { configSchema, RouterError, worker, workers, type RoutingConfig } from "./decision";
 import {
   checkInlineHooks,
@@ -121,9 +122,9 @@ export function projectRoot(path = process.cwd()) {
 
 // The compiled CLI must not install a hook that would launch a different build.
 // Source tools generate fixtures without relying on the developer's global CLI.
-export function verifyShortcut(home = process.env.HOME) {
-  const shortcut = home && join(home, ".local/bin/codex-router");
-  if (!shortcut || !isAbsolute(shortcut) || !existsSync(shortcut))
+export function verifyShortcut(home = process.env.HOME ?? "") {
+  const shortcut = join(home, ".local/bin/codex-router");
+  if (!isAbsolute(shortcut) || !existsSync(shortcut))
     throw new RouterError("Missing or broken ~/.local/bin/codex-router.");
   if (!statSync(shortcut).isFile())
     throw new RouterError("Expected a file at ~/.local/bin/codex-router.");
@@ -133,18 +134,23 @@ export function verifyShortcut(home = process.env.HOME) {
     throw new RouterError("Cannot execute ~/.local/bin/codex-router.");
   }
   const file = realpathSync(shortcut);
+  // A link pinned to the current keg resolves correctly only until the next upgrade.
+  checkBrewLink(home, file);
   if (import.meta.dir.startsWith("/$bunfs/") && file !== realpathSync(process.execPath))
     throw new RouterError("~/.local/bin/codex-router points to a different build.");
   return file;
 }
 
-function checkShortcut() {
+function checkShortcut(action?: "plan" | "install") {
   if (!import.meta.dir.startsWith("/$bunfs/")) return;
+  if (action && brewShortcut(process.env.HOME ?? "", process.execPath, action === "install"))
+    return;
   try {
     verifyShortcut();
-  } catch {
+  } catch (error) {
+    if (error instanceof RouterError) throw error;
     throw new RouterError(
-      "Check ~/.local/bin/codex-router. Reinstall the CLI or relink the built checkout.",
+      "Check ~/.local/bin/codex-router. For Homebrew, run codex-router setup here. Otherwise reinstall the CLI or relink the built checkout.",
     );
   }
 }
@@ -443,7 +449,7 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
   const personal = mode === "personal";
   const instructions = personal ? "" : existing === null ? guidance + "\n" : existing + prefix;
   const projectConfig = checkCompatibility(root, prior, instructions);
-  checkShortcut();
+  checkShortcut("plan");
   const original = read(root, hooks);
   const existingPrompt = checkJsonHooks(original);
   const inline = personal && original !== null;
@@ -584,6 +590,7 @@ function commitInstall(plan: ReturnType<typeof planInstall>) {
       `Existing ${mode} settings found. Run init in a terminal, add --reuse-settings to keep them, or add --reset-settings to back them up and start fresh.`,
     );
   const { root } = project;
+  checkShortcut("install");
   apply(project, edits, () => {
     if (mode === "personal") checkIgnored(root, names);
     const current = installationInfo(root);

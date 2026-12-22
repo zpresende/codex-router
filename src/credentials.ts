@@ -4,6 +4,7 @@ import { z } from "zod";
 import { configSchema, decide, estimatedStandardUsd, RouterError, type Send } from "./decision";
 import { hash, type InstallMode } from "./installation";
 import { ask, chooseSettings, terminal } from "./terminal";
+import { brewShortcut } from "./homebrew";
 import {
   checkoutIdentity,
   installationOptions,
@@ -117,13 +118,24 @@ type Selection = {
   changes: Change[];
 };
 const cancelled = "Setup cancelled. No keys were changed.";
+function routingGuide() {
+  const cost = estimatedStandardUsd(1_000 * 1_000).toFixed(2);
+  return [
+    "Codex uses your ChatGPT plan for the chat and workers.",
+    "OpenAI bills the Decisions API separately for worker selection.",
+    "Each routed prompt makes one request. A retry adds one request.",
+    `About $${cost} for 1,000 requests at 1,000 uncached input tokens each.`,
+    "Decisions receives your prompt, pasted text, relevant project notes and any follow-up hint. Keep secrets out of prompts and notes.",
+    "The router excludes chat history, workspace files and image attachments.",
+  ].join("\n");
+}
 const keyGuide = [
-  "Codex Router uses OpenAI Decisions to choose a worker for each prompt.",
   "Open https://platform.openai.com/api-keys",
-  "Select your API project and click Create new secret key.",
+  "Select the project with your API credits and choose Create new secret key.",
   "Permissions → Restricted → Model capabilities → Decisions → Request",
   "Allow only POST /v1/decisions. Leave other permissions at None.",
-  "Monthly spend limit → Set hard limit. Consider $1/month if available.",
+  "Monthly spend limit → Set hard limit if available. Consider $1/month to start.",
+  "Limits can take time to apply. Spending may exceed the limit.",
   "Click Create secret key and copy it.",
 ].join("\n");
 
@@ -187,11 +199,13 @@ async function selectKey(
   if (project && entered !== null) {
     const scope = (
       await ask(
-        (local !== null ? "Choosing this project will replace its current key.\n" : "") +
+        "Keychain keeps the key on your Mac. This choice leaves routing unchanged.\n" +
+          (local !== null ? "Choosing this project will replace its current key.\n" : "") +
           (common !== null
             ? "Changing the default key affects every project that uses it."
-            : "Projects without their own key will use the default key."),
-        "Projects",
+            : "Projects without their own key will use the default key.") +
+          (current === null ? "\nFor a first try, choose This project only." : ""),
+        "Where should this key be used?",
         [
           [projectScope, "This project only"],
           [sharedScope, "Set as default"],
@@ -291,11 +305,9 @@ export async function configure(
       (env
         ? "DECISIONS_API_KEY takes priority. Unset it to use or change keys in Keychain.\n"
         : "") +
-        "OpenAI bills Decisions separately from your ChatGPT subscription.\n" +
-        "Each routed prompt or retry makes one request. At the standard rate, " +
-        `1,000 requests with 1,000 uncached input tokens each cost about $${estimatedStandardUsd(1_000_000).toFixed(2)}.\n` +
-        "The optional test sends one sample request that may use API credits.\n" +
-        "Check your credits before choosing “Send test request”.\n" +
+        "Choose Skip test to finish key setup offline.\n" +
+        "One sample request may use API credits. It omits notes and starts no workers.\n" +
+        "Check your available credits before sending the test.\n" +
         "https://platform.openai.com/settings/organization/billing/credit-grants",
       "Test your key (optional)",
       [
@@ -347,7 +359,7 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
   if (!process.stdin.isTTY || !process.stderr.isTTY)
     throw new RouterError("Run codex-router setup in an interactive terminal.");
   const { root, sharedOnly, env } = options;
-  const { header, muted, success, accent, paragraph } = terminal(process.stderr);
+  const { header, bold, muted, success, accent, paragraph } = terminal(process.stderr);
   const write = (line: string) => process.stderr.write(line + "\n");
   write(header("Setup"));
   if (root) write("  Project  " + accent(JSON.stringify(root)));
@@ -368,6 +380,12 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
   let initial: ReturnType<typeof inspectSetupProject>;
   try {
     identity = root && checkoutIdentity(projectPaths(root));
+    if (
+      root &&
+      import.meta.dir.startsWith("/$bunfs/") &&
+      brewShortcut(process.env.HOME ?? "", process.execPath, true)
+    )
+      write(paragraph("Homebrew hook shortcut ready at ~/.local/bin/codex-router."));
     initial = inspectSetupProject(root);
   } catch (error) {
     throw setupProblem(error, "No API keys were read or changed.", true);
@@ -383,6 +401,8 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
       ),
     );
   }
+  write("\n  " + bold("Costs and privacy"));
+  write(paragraph(routingGuide()));
   write(muted(paragraph("Use ↑/↓ or type a shortcut. Return confirms. Ctrl+C cancels.")));
   // A checkout can change while waiting for input, Keychain or the API.
   function recheck() {
@@ -433,15 +453,20 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
     const descriptions: string[] = [];
     if (available.includes("personal")) {
       choices.push([["p", "personal"], "Personal · This checkout only"]);
-      descriptions.push("Personal keeps routing files out of Git and leaves AGENTS.md unchanged.");
+      descriptions.push(
+        "For a first try, choose Personal. It keeps routing files out of Git and leaves AGENTS.md unchanged.",
+      );
     }
     if (available.includes("team")) {
       choices.push([["t", "team"], "Team · Review changes for Git"]);
-      descriptions.push("Team adds instructions to AGENTS.md and creates files you can commit.");
+      descriptions.push(
+        "Team adds instructions to AGENTS.md and creates files you can commit. Your key stays private.",
+      );
     }
 
     const answer = await ask(
-      descriptions.join("\n") +
+      (available.length > 1 ? "Either mode can use a project key or your default key.\n" : "") +
+        descriptions.join("\n") +
         "\n" +
         "Once approved in Codex, the hook sends your prompts and any project notes you configure to OpenAI Decisions.\n" +
         "Would you like to enable routing in this project?",

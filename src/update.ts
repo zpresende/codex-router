@@ -4,6 +4,7 @@ import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import { version } from "../package.json";
 import { inspectExecutable } from "./executable";
+import { brewTarget } from "./homebrew";
 import { RouterError } from "./decision";
 
 const releases = "https://github.com/zpresende/codex-router/releases";
@@ -71,6 +72,12 @@ export function update(options: Options = {}) {
     arch = nativeArch(),
     get = download,
   } = options;
+  if (brewTarget(executable))
+    throw new RouterError(
+      check
+        ? "Homebrew manages this installation. Run brew outdated codex-router."
+        : "Homebrew manages this installation. Run brew upgrade codex-router.",
+    );
   const original = inspectExecutable(home, executable);
   const redirect = get(releases + "/latest").toString();
   const prefix = releases + "/tag/";

@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="760" height="920" viewBox="0 0 760 920" role="img" aria-labelledby="title description">
+  <title id="title">Verify a routed prompt in two terminals</title>
+  <desc id="description">Keep codex-router verify open. Review the hook in Codex, then use a fresh chat with Sol Low. After checking API credits, submit your own prompt once. Compare the selected profile to the completed child task in /subagents. The example uses Sol Medium.</desc>
+  <style>
+    text { font: 18px -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; fill: #d3deea }
+    .step { font-size: 21px; font-weight: 650; fill: #f7fafc }
+    .num { font-weight: 700; text-anchor: middle; fill: #101923 }
+    .tag { font-size: 14px; font-weight: 700; letter-spacing: 1.4px }
+    .code { font: 17px "SFMono-Regular", Menlo, Consolas, monospace; fill: #eef4fa }
+    .shell { fill: #72e4c4 }
+    .codex { fill: #99c6ff }
+    .note { fill: #ffce83 }
+    .panel { fill: #0c131d; stroke: #334154 }
+  </style>
+  <rect width="760" height="920" rx="18" fill="#162130"/>
+  <path d="M40 43V705" stroke="#435367" stroke-width="2"/>
+
+  <circle cx="40" cy="40" r="17" fill="#72e4c4"/>
+  <text x="40" y="46" class="num">1</text>
+  <text x="76" y="47" class="step">Check the project locally</text>
+  <text x="730" y="45" text-anchor="end" class="tag shell">TERMINAL 1 · ROUTER</text>
+  <rect x="76" y="65" width="654" height="84" rx="10" class="panel"/>
+  <text x="96" y="98" class="code"><tspan class="shell">$ </tspan>codex-router verify</text>
+  <text x="96" y="128" class="code shell">✓ Local checks passed.<tspan fill="#bac8d8">  No API request was sent.</tspan></text>
+  <text x="76" y="179">Fix blockers and review warnings. Press Return to finish offline.</text>
+
+  <circle cx="40" cy="224" r="17" fill="#99c6ff"/>
+  <text x="40" y="230" class="num">2</text>
+  <text x="76" y="231" class="step">Match the hook in the same checkout</text>
+  <text x="730" y="229" text-anchor="end" class="tag codex">TERMINAL 2 · CODEX</text>
+  <rect x="76" y="249" width="654" height="140" rx="10" class="panel"/>
+  <g>
+    <text x="96" y="280" class="code codex">› /hooks</text>
+    <text x="96" y="309" class="code">UserPromptSubmit<tspan x="330" fill="#bac8d8">.codex/hooks.json</tspan></text>
+    <text x="96" y="338" class="code">"$HOME/.local/bin/codex-router" hook</text>
+    <text x="96" y="369" class="code codex">› /new<tspan x="205">› /model</tspan><tspan x="330" fill="#eef4fa">gpt-6.2-sol · low</tspan></text>
+  </g>
+  <text x="76" y="419">Match the file and command in Terminal 1. Check for duplicates.</text>
+  <text x="76" y="445">Approve only if trusted. Start a new chat and select Sol Low.</text>
+
+  <circle cx="40" cy="491" r="17" fill="#72e4c4"/>
+  <text x="40" y="497" class="num">3</text>
+  <text x="76" y="498" class="step">Send your one-time prompt</text>
+  <text x="730" y="496" text-anchor="end" class="tag shell">ROUTER → CODEX</text>
+  <text x="76" y="530" class="note">Check your API credits first. Submitting uses your ChatGPT plan too.</text>
+  <rect x="76" y="548" width="654" height="82" rx="10" class="panel"/>
+  <text x="96" y="580" class="code shell">[s] Show prompt<tspan x="330" fill="#bac8d8">Copy your full line once</tspan></text>
+  <text x="96" y="609" class="code"><tspan class="codex">› </tspan>What is 17 + 25? No files or shell. <tspan class="note">[check …]</tspan></text>
+  <text x="76" y="659">After the reply, press Return in Terminal 1 to check the selection.</text>
+
+  <circle cx="40" cy="705" r="17" fill="#99c6ff"/>
+  <text x="40" y="711" class="num">4</text>
+  <text x="76" y="712" class="step">Compare the completed worker</text>
+  <text x="730" y="710" text-anchor="end" class="tag codex">CODEX · EXAMPLE</text>
+  <rect x="76" y="730" width="654" height="102" rx="10" class="panel"/>
+  <text x="96" y="761" class="code shell">Selected<tspan x="230" fill="#eef4fa">routed_sol_medium · gpt-6.2-sol · medium</tspan></text>
+  <text x="96" y="790" class="code codex">/subagents<tspan x="230" fill="#eef4fa">routed_sol_medium · gpt-6.2-sol · medium</tspan></text>
+  <text x="230" y="817" class="code codex">Completed · 42</text>
+  <text x="76" y="863">Check the role, model, effort and answer for this turn.</text>
+  <text x="76" y="890">If details are hidden, choose <tspan font-weight="700" fill="#f7fafc">Could not confirm</tspan> in Terminal 1.</text>
+</svg>

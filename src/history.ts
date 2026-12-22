@@ -100,7 +100,13 @@ function historyState(project: ProjectPaths): {
   }
 }
 
-function readStats(db: Database, since: string | null) {
+function readStats(
+  db: Database | undefined,
+  since: string | null,
+  until: string | null,
+  details: boolean,
+) {
+  if (!db) return { groups: [], recent: [], observed: [], turns: 0 };
   const count = z.int().nonnegative();
   const profile = z.enum(workers.map(({ name }) => name));
   const group = z.object({
@@ -121,60 +127,64 @@ function readStats(db: Database, since: string | null) {
     retry: z.union([z.literal(0), z.literal(1)]),
     source: z.enum(["hook", "route", "retry", "unknown"]),
   });
-  // Keep the summary and the ten latest entries on the same snapshot.
-  return db.transaction(() => {
-    const source = hasSource(db) ? "source" : "NULL";
-    const from = `FROM routes WHERE (?1 IS NULL OR created_at >= ?1)`;
-    const groups = z.array(group).parse(
-      db
-        .query(`
+
+  const source = hasSource(db) ? "source" : "NULL";
+  const range = "WHERE (?1 IS NULL OR created_at >= ?1) AND (?2 IS NULL OR created_at < ?2)";
+  const from = `FROM routes ${range}`;
+  const groups = z.array(group).parse(
+    db
+      .query(`
       SELECT worker, count(*) AS requests, sum(retry) AS retries,
         count(*) FILTER (WHERE ${source}='hook') AS submissions,
         count(*) FILTER (WHERE ${source}='route') AS manual,
         sum(latency_ms) AS total_ms, count(input_tokens) AS reported,
         sum(input_tokens) AS known_input_tokens
       ${from} GROUP BY worker ORDER BY requests DESC, worker`)
-        .all(since),
-    );
-    const recent = z.array(entry).parse(
-      db
-        .query(`
+      .all(since, until),
+  );
+  // A comparison only needs aggregates, never individual rows.
+  const recent = !details
+    ? []
+    : z.array(entry).parse(
+        db
+          .query(`
       SELECT created_at, worker, latency_ms, input_tokens, retry,
         coalesce(${source}, CASE WHEN retry THEN 'retry' ELSE 'unknown' END) AS source
       ${from} ORDER BY id DESC LIMIT 10`)
-        .all(since),
-    );
-    const hasTurns = db
-      .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_turns'")
-      .get();
-    const turn = z.object({
-      role: profile,
-      model: z.enum([...models, "other", "mixed"]),
-      created_at: entry.shape.created_at,
-    });
-    const where = "FROM worker_turns WHERE (?1 IS NULL OR created_at >= ?1)";
-    const observed = hasTurns
+          .all(since, until),
+      );
+  const hasTurns = db
+    .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_turns'")
+    .get();
+  const turn = z.object({
+    role: profile,
+    model: z.enum([...models, "other", "mixed"]),
+    created_at: entry.shape.created_at,
+  });
+  const where = `FROM worker_turns ${range}`;
+  const observed =
+    hasTurns && details
       ? z
           .array(turn)
           .parse(
             db
               .query(`SELECT created_at,role,model ${where} ORDER BY rowid DESC LIMIT 10`)
-              .all(since),
+              .all(since, until),
           )
       : [];
-    const turns = hasTurns
-      ? z.object({ n: count }).parse(db.query(`SELECT count(*) n ${where}`).get(since)).n
-      : 0;
-    return { groups, recent, observed, turns };
-  })();
+  const turns = hasTurns
+    ? z.object({ n: count }).parse(db.query(`SELECT count(*) n ${where}`).get(since, until)).n
+    : 0;
+  return { groups, recent, observed, turns };
 }
 
-function load(path: string, since: string | null) {
-  if (!existsSync(path)) return { groups: [], recent: [], observed: [], turns: 0 };
+function load<T>(path: string, query: (db?: Database) => T) {
+  if (!existsSync(path)) return query();
   try {
     const db = new Database(path, { readonly: true });
     try {
-      return readStats(db, since);
+      // Both comparison periods, or the summary and recent entries, share one snapshot.
+      return db.transaction(() => query(db))();
     } finally {
       db.close();
     }
@@ -185,11 +195,7 @@ function load(path: string, since: string | null) {
   }
 }
 
-export function stats(project: ProjectPaths, days?: number) {
-  const since = days
-    ? new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 19).replace("T", " ")
-    : null;
-  const { groups, recent, observed, turns } = load(location(project), since);
+function summarize(groups: ReturnType<typeof readStats>["groups"]) {
   const mean = (total: number, n: number) => Math.round((total * 10) / n) / 10;
   let requests = 0,
     retries = 0,
@@ -209,17 +215,6 @@ export function stats(project: ProjectPaths, days?: number) {
     return { ...row, mean_ms: mean(total_ms, row.requests) };
   });
   return {
-    ...historyState(project),
-    workerTurns: turns,
-    recentWorkerTurns: observed.map((turn) => ({
-      ...turn,
-      modelMatchesRole:
-        turn.model === "other" || turn.model === "mixed"
-          ? null
-          : worker(turn.role).model === turn.model,
-    })),
-    days: days ?? null,
-    since_utc: since,
     totals: {
       requests,
       submissions,
@@ -232,6 +227,69 @@ export function stats(project: ProjectPaths, days?: number) {
       estimated_standard_usd: reported ? estimatedStandardUsd(tokens) : null,
     },
     routes,
+  };
+}
+
+function utc(ms: number) {
+  return new Date(ms).toISOString().slice(0, 19).replace("T", " ");
+}
+
+// Include the current SQLite timestamp second exactly once in a half-open range.
+function periodEnd(now: number) {
+  return Math.floor(now / 1000) * 1000 + 1000;
+}
+
+export function stats(project: ProjectPaths, days?: number) {
+  const end = periodEnd(Date.now());
+  const since = days ? utc(end - days * 86_400_000) : null;
+  const { groups, recent, observed, turns } = load(location(project), (db) =>
+    readStats(db, since, days ? utc(end) : null, true),
+  );
+  return {
+    ...historyState(project),
+    workerTurns: turns,
+    recentWorkerTurns: observed.map((turn) => ({
+      ...turn,
+      modelMatchesRole:
+        turn.model === "other" || turn.model === "mixed"
+          ? null
+          : worker(turn.role).model === turn.model,
+    })),
+    days: days ?? null,
+    since_utc: since,
+    ...summarize(groups),
     recent,
   };
+}
+
+export function compareUsage(project: ProjectPaths, days = 7, now = Date.now()) {
+  const end = periodEnd(now);
+  const span = days * 86_400_000;
+  return load(location(project), (db) => {
+    function period(start: number) {
+      const since = utc(start);
+      const until = utc(start + span);
+      const { groups, turns } = readStats(db, since, until, false);
+      const { totals } = summarize(groups);
+      const prompts = { sol: 0, astra: 0 };
+      for (const row of groups) {
+        const family = worker(row.worker).model === models[0] ? "sol" : "astra";
+        prompts[family] += row.submissions;
+      }
+      return {
+        since_utc: since,
+        until_utc: until,
+        totals,
+        promptSelections: prompts,
+        workerTurns: turns,
+      };
+    }
+    return {
+      ...historyState(project),
+      days,
+      current: period(end - span),
+      previous: period(end - 2 * span),
+      subscriptionSavings: null,
+    };
+  });
 }

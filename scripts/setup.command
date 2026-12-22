@@ -53,8 +53,28 @@ create_shortcut() {
 }
 
 report_shortcut() {
-  print -r -- "Linked $shortcut to $router"
+  router_feedback '✓' "Linked $shortcut to $router"
   router_next_steps "$on_path"
+}
+
+run_checks() {
+  if ! router_terminal; then
+    bun run check
+    return
+  fi
+  # Summarize passing tests while keeping failures and the final totals visible.
+  # A failing Bun process must still stop installation and trigger cleanup.
+  setopt localoptions pipefail
+  local line
+  local -i passed=0
+  bun run check 2>&1 | while IFS= read -r line || [[ -n "$line" ]]; do
+    if [[ "$line" == '(pass) '* ]]; then
+      (( ++passed ))
+      if (( passed % 50 == 0 )); then print -r -- "       $passed tests passed"; fi
+    else
+      print -r -- "$line"
+    fi
+  done
 }
 
 (( $# <= 1 )) || stop_install "Usage: zsh scripts/setup.command [--link | --unlink]"
@@ -67,7 +87,7 @@ check_shortcut
 if [[ "${1-}" == --unlink ]]; then
   if owns_shortcut; then
     unlink "$shortcut"
-    print -r -- "Removed $shortcut"
+    router_feedback '✓' "Removed $shortcut"
   fi
   exit 0
 fi
@@ -98,7 +118,9 @@ clean_stage() {
   rm -rf -- "$stage"
 }
 trap clean_stage EXIT
-echo "Preparing $stage"
+router_feedback '◆' 'Codex Router  ·  Build from source'
+print
+router_feedback '1/5' 'Preparing the source checkout'
 if [[ -d "$source_dir/.git" ]]; then
   git clone -q --no-local "$source_dir" "$stage"
   git -C "$stage" remote remove origin
@@ -109,18 +131,24 @@ else
 fi
 cd "$stage"
 if [[ -d "$source_dir/node_modules/zod" && -x "$source_dir/node_modules/.bin/tsc" ]]; then
+  router_feedback '2/5' 'Copying local dependencies'
   cp -R "$source_dir/node_modules" .
 else
-  bun install --ignore-scripts
+  router_feedback '2/5' 'Installing dependencies with Bun'
+  bun install --ignore-scripts || stop_install "Could not install dependencies. Check the Bun output above."
 fi
-bun run check
-bun run build
+router_feedback '3/5' 'Running offline checks. This can take a few minutes.'
+run_checks || stop_install "Offline checks failed. Review the output above before retrying."
+router_feedback '4/5' 'Building and checking the CLI'
+bun run build || stop_install "Build failed. Review the Bun output above before retrying."
 ./dist/codex-router --help | grep -q '^  setup ' ||
   stop_install "Built CLI lacks setup. Check the source checkout and its committed version."
 cd "$parent"
+router_feedback '5/5' 'Installing the checkout and linking the CLI'
 check_target
 create_shortcut "$stage/dist/codex-router"
 mv "$stage" "$target"
 trap - EXIT
-echo "Ready at $target"
+print
+router_feedback '✓' "Ready at $target"
 report_shortcut

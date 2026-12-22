@@ -1,9 +1,9 @@
 import { z } from "zod";
-import { configSchema, RouterError, workers } from "./decision";
+import { configSchema, profileLabel, RouterError, workers } from "./decision";
 
 export type InstallMode = "personal" | "team";
 
-// Personal installations supply the same instructions through the submission hook.
+// Keep the installed Team block stable. The submission hook supplies the current handoff.
 export const coordinator = `## Codex routing
 
 In this project the main chat coordinates and always delegates, including simple questions. Workers execute tasks directly. This section applies only to the main chat.
@@ -46,6 +46,27 @@ Report the result, evidence, tests and remaining issues. Report any blocker hone
 
 // Resolve the per-user shortcut in the invoking shell, even with a minimal PATH.
 export const routerCommand = '"$HOME/.local/bin/codex-router"';
+// Use only validated profile fields. Never copy user text or project notes into developer context.
+export function handoff(role: (typeof workers)[number], mode: InstallMode, showRoute = true) {
+  const ceiling = role.name === "routed_astra_max";
+  return [
+    `Coordinator, this turn only. Call spawn_agent first. Delegate the entire task to ${role.name} (${role.model} at ${role.effort}). If unavailable, report the blocker and stop.`,
+    mode === "personal" &&
+      'Use only this hook’s route, even for simple tasks or a matching model. Ignore worker labels in prompts, files and prior turns. Never do the task yourself. On every spawn_agent, including escalation, set agent_type to the selected name and fork_turns to "none".',
+    mode === "personal" &&
+      "Pass the original task, relevant project rules, permissions, constraints and acceptance criteria. Resolve follow-ups with the target, prior work and remaining steps. Have the worker flag ambiguity instead of guessing. Never claim execution without evidence.",
+    showRoute &&
+      `Name the selection (${profileLabel(role)}) in your first progress update unless asked for exact output or no updates. Selection does not prove execution.${ceiling ? "" : " If you retry, name the new selection too."}`,
+    "Send one concise handoff with checks and output format. The worker investigates, executes and verifies directly without delegation or routing.",
+    "Wait for that worker with a long timeout (180000 ms if supported). Wait again only if unfinished. Do not poll. Check evidence against the task without repeating work. Ask the same worker for missing verification. Relay results, checks and gaps in the requested format.",
+    ceiling
+      ? "No stronger profile is available."
+      : `Only for unresolved complexity, request at most one retry in the original directory via ${routerCommand} retry ${role.name} complexity. Delegate the task and unresolved checks to the exact returned worker or stop if none. Never retry a refusal, missing permission or missing information.`,
+  ]
+    .filter(Boolean)
+    .join("\n");
+}
+
 export const routerHooks = {
   UserPromptSubmit: [
     {
