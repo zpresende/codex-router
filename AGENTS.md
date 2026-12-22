@@ -11,7 +11,8 @@ subscription usage.
 
 - `src/cli.ts` handles commands and the Codex `UserPromptSubmit` hook. Return the
   selected profile as developer context or block with a safe, actionable reason on failure.
-  Ask the coordinator to surface the selection unless `showRoute` is false. Reserve
+  Unless `showRoute` is false, ask the coordinator to surface the selection and
+  credit the returning worker only when confirmed and the requested format allows. Reserve
   `systemMessage` for warnings. Use the per-turn handoff in `src/installation.ts` to
   delegate first, wait for the worker without polling and check returned evidence
   without repeating completed work. Preserve follow-up context, requested formats and
@@ -48,6 +49,14 @@ subscription usage.
   Distinguish recorded sessions, controlled worker tests and simulated API responses.
   Check timings and estimated credits against the saved benchmark in tests. Keep the demo
   independent of Git, credentials, workers, network and local history.
+- Load `src/playground.ts` only for the interactive `playground` command. Keep examples,
+  visible draft editing and profile exploration offline. Reject multiline pastes before
+  a partial draft can reach live review. Check fixed targets against
+  independent evaluation cases. Never infer a live selection from an example or a pick.
+  Require an enabled checkout and explicit credit confirmation for each live request.
+  Recheck identity and effective settings before and after credential lookup. Send
+  only the prompt and applicable notes, without picks or previous selections. Never
+  start workers or access routing history or follow-up storage from the playground.
 - Load `src/verify.ts` only for `verify`. Start with doctor and default to finishing
   offline. Separate local passes, warnings and blockers in the terminal and JSON.
   Warnings require review. Blockers stop the guide before it can offer a prompt.
@@ -56,12 +65,19 @@ subscription usage.
   Only the user submits the synthetic prompt after reviewing trust and credits.
   `src/probe.ts` matches that exact one-time prompt in the same checkout through a
   private temporary Unix socket. Send only an outcome digest. Keep ordinary hooks
-  free of socket I/O and preserve routing if reporting fails. Keep results in memory,
-  close on cancellation and require a separate manual worker check in Codex.
+  free of socket I/O and preserve routing if reporting fails. Display matching results
+  automatically and keep listening through manual worker confirmation in Codex.
+  Match the untrimmed prompt exactly. Reject duplicates and recheck the checkout,
+  installation and full validated settings before accepting confirmation. Keep notes
+  and the settings digest out of reports.
+  Keep results in memory and close the socket on completion or cancellation.
 - `src/credentials.ts` handles interactive `setup` and credential selection. Use the environment
   override, then the checkout's Keychain item, then the shared item. Stop on invalid or
   inaccessible credentials. Explain API costs and data sharing before key selection.
   Keep key scope separate from routing mode and recommend only available modes.
+  Show the two numbered steps only when setup can offer project activation.
+  Lead project summaries with routing status. Offer only available init commands
+  when routing is off and reserve verification guidance for installed projects.
   Verify before saving only when the user confirms credits and
   authorizes one synthetic check. Recheck the active account and checkout after verification,
   including when keeping a saved key. Ask separately before enabling project routing.
@@ -97,8 +113,15 @@ subscription usage.
   Decisions starts. Warn in linked worktrees that Codex can load hooks from the main
   checkout. Review hook discovery with offline `hooks/list` in disposable homes.
   On Macs with ChatGPT desktop installed, `bun --no-env-file tests/desktop.ts --offline`
-  checks the bundled engine without starting a chat. Keep engine evidence separate
-  from desktop UI verification and live Decisions testing.
+  checks the bundled engine without starting a chat. Append `--cli` to test the Codex
+  executable on PATH instead. Keep these checks in disposable homes and report
+  [worktree discovery](docs/verification.md) separately from desktop UI verification
+  and live Decisions testing.
+  For [per-prompt override research](docs/overrides.md), run
+  `bun --no-env-file tests/overrides.ts --offline` with the same optional `--cli` flag.
+  Use isolated homes, an offline loopback provider and a trusted blocking hook.
+  Require a matching blocked event for each synthetic turn. Keep worker labels in
+  prompt text untrusted.
 - `src/project.ts` manages preflight, installation, status and removal. Require an explicit
   choice before reusing or resetting valid settings for the selected mode. Recheck the
   filesystem identities of the checkout, .git entry and Git directory, plus the saved
@@ -107,6 +130,14 @@ subscription usage.
   The target coordinator (Sol Low by default) delegates the full task, passes context and
   checks evidence. Workers execute directly. Allow one stronger attempt for complexity only.
   Never retry a refusal or missing permission or information.
+- Keep `pause` and `resume` local to the installed checkout. Use the private
+  `codex-router-paused` marker in worktree Git metadata for both modes. Reject
+  unsafe markers and clear the verified marker during project removal. Leave the
+  Team block, hook files, settings and records unchanged. While paused, supply
+  a direct-work instruction for this turn only, before credentials or follow-up
+  storage. Skip worker observations, block live selection and verification, and
+  keep previews and stored stats available. Recheck checkout identity and pause state
+  after key lookup. Validate the target of a .git file even if its inode is unchanged.
 - `src/history.ts` stores opt-in routing metrics in Bun SQLite under Git metadata. Reuse
   the checkout and metadata paths from one Git lookup per submission. Keep evaluation
   timings numeric and separate from normal hook output and stored history.
@@ -116,6 +147,12 @@ subscription usage.
   Decisions cost only for reported input tokens and show coverage. History toggles edit
   only the active history setting and preserve existing records. Recheck the preference
   after Decisions responds. Warn on history failures without discarding a validated route.
+- Load `src/activity.ts` only for `activity`. Validate the local installation and read
+  the three latest prompt selections and worker observations independently in one
+  read-only snapshot. Filter manual, retry and unknown sources before limiting.
+  Keep `--watch` bound to one checkout, close the database between refreshes and
+  print only changed displays. Redirected output returns one JSON snapshot.
+  Never infer hook approval, current execution, effort or success from local records.
 - `src/stats.ts` formats terminal reports from the existing read-only snapshot. Keep
   plain `stats` noninteractive and piped output JSON. In `stats --interactive`, reuse the
   snapshot until refresh or a range change. Fit narrow terminals and distinguish
@@ -185,7 +222,16 @@ only. Verify actual model, effort and execution separately when testing integrat
   worker window, final reporting and completed waits in the benchmark only. Leave the
   last two time intervals unknown if completion evidence arrives late. Bound any
   additional wait and reject missing evidence without starting another turn.
+  Split dispatch at a single completed submission hook in the parent turn before
+  the first verified child. Keep coordinator and startup time together. Never retain
+  call IDs or messages. Report coverage separately for each split.
   Label Standard rate estimates separately from actual quota and billing.
+- `tests/handoff.ts --offline` checks the pagination fixture and comparison schedule.
+  Require explicit approval for `--workers` (eight ChatGPT turns). Compare current
+  and compact handoffs in both modes, reversing order within each. Keep the candidate
+  in the benchmark only. Use the fixed Sol Low coordinator, Sol Medium worker and
+  at most one Astra High complexity retry. Require verified execution and strict
+  grading. Judge full turns separately from dispatch. Never call Decisions.
 - `tests/sessions.ts` separately compares matched three-turn chats with live first
   selections. Check `--offline` first. Require explicit permission for 12 subscription
   turns, up to one stronger worker per routed turn and six Decisions requests, plus
@@ -193,8 +239,23 @@ only. Verify actual model, effort and execution separately when testing integrat
   in the runner. Accept only the expected synthetic submission once per step through
   the private socket. Check hint continuity and fresh child evidence. Reconcile
   per-turn usage against cumulative totals and report Decisions estimates separately.
-  Decisions latency must fit within dispatch time when measured, otherwise within the turn.
+  Decisions latency must fit within the submission interval when measured, otherwise
+  within dispatch time or, for older measurements, the full turn.
   The only retry is fixed Astra Max for complexity. Preserve the fixed-route benchmark.
+- `tests/mixed.ts` compares direct Astra High, current routing and guidance to group
+  independent worker checks. Run `--offline` first. Require separate approval for
+  18 subscription turns and six Decisions calls plus confirmed credits before
+  `--workers --credits-checked`. Reuse the exact live profile on the paired replay,
+  including follow-up hints. Keep the guidance in disposable projects only. Count
+  coordinator and worker requests separately, including any complexity retry. Treat
+  missing child command events as unknown. Report observed time separately from
+  estimates that add Decisions latency to replays. Never restart a partial run
+  without a new budget.
+- Keep `bun.lock` in sync with dependency changes. Clean installs use
+  `bun install --frozen-lockfile --ignore-scripts`. Keep [CI](.github/workflows/ci.yml) read-only
+  with actions pinned by commit. Run offline checks and native installer tests on both
+  standard macOS architectures. Verify releases with `bun --no-env-file tests/release.ts`
+  after packaging. The published check validates downloads without executing them.
 - Run `bun run check` for type checking, Oxlint, Oxfmt check-only and offline tests. Verify
   packaging changes with `bun run build` for the standalone executable. Review changes to
   `scripts/` carefully. The source installer creates a checkout in `~/.local/share/codex-router`

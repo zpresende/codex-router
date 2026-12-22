@@ -1,5 +1,36 @@
 # Changelog
 
+## 1.5.0 — 2026-12-22
+
+Pause routing in one checkout, watch recent selections in your terminal and try your own prompts in the routing playground without starting a worker.
+
+### Upgrading from 1.4.0
+
+- **Homebrew** — Run `brew upgrade codex-router`.
+- **Standalone macOS CLI** — Run `codex-router update`.
+- **Source build** — [Rebuild the linked checkout](docs/reference.md#build-from-source) with the 1.5.0 source.
+
+Existing Personal and Team installations keep their settings, keys and history. You can skip setup. Check that `codex-router --version` prints `1.5.0`, then run `codex-router doctor` in an enabled project.
+
+### Routing controls and activity
+
+- Use [`codex-router pause` and `codex-router resume`](docs/reference.md#pause-and-resume-routing) to switch routing off and back on for one checkout. Keep the hook enabled. While paused, it asks the main chat to handle new prompts directly and skips Decisions, follow-up hints and recording. Work already underway can finish.
+- [`codex-router activity`](docs/reference.md#watch-routing-activity) shows the last three recorded prompt selections and the last three worker observations separately. Use `--watch` to follow changes or `--json` for one snapshot. History and worker tracking remain opt-in.
+- With route updates enabled, the router now asks the coordinator to name the returning worker only when its identity is confirmed and the requested format allows it.
+
+### Setup and verification
+
+- `codex-router setup` now shows two numbered steps when project activation is available. Choose a key first, then select an available routing mode or leave routing off by default.
+- [`codex-router playground`](docs/reference.md#routing-playground) lets you edit examples and explore profiles offline. Comparing a prompt with Decisions requires an enabled checkout and approval for each potentially billable request. Multiline pastes are rejected to prevent sending a partial draft.
+- [`codex-router verify`](docs/reference.md#visual-walkthrough) automatically displays the result for the exact one-time prompt. You still approve the hook and confirm the worker in Codex. The guide rejects duplicate results and stops if the checkout, installation or routing settings change.
+- A pause, checkout replacement or change to the Git metadata location during credential lookup blocks transmission to Decisions.
+
+### Benchmarks and release checks
+
+- In the [mixed workload benchmark](docs/mixed-benchmark.md) on the 1.4.0 development checkout, all three approaches passed 51/51 checks. Current routing used 30.0% fewer estimated Standard credits than direct Astra High and took 31.4 seconds longer per turn on average after adding matched Decisions latency to replays. Actual quota and billing were not measured.
+- The [shorter handoff](docs/handoff-comparison.md) and grouped worker checks stayed experimental. Neither improved overall completion time in these trials.
+- [GitHub Actions](docs/evaluation.md#github-actions) checks locked dependencies, offline tests, macOS packaging and native installation on Apple Silicon and Intel. A separate job validates published downloads without executing them.
+
 ## 1.4.0 — 2026-12-22
 
 Compare routing activity across two periods, explore five offline scenarios and follow an illustrated guide to verify your first worker.

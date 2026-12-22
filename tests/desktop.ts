@@ -1,4 +1,4 @@
-// Explicit integration check for the app's local engine. Never starts a chat.
+// Explicit discovery check for the bundled engine or CLI. Never starts a chat.
 import { spawn } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -10,18 +10,21 @@ import { config, hooks, routerCommand, type InstallMode } from "../src/installat
 import { install, remove, setExecution, setHistory, status } from "../src/project";
 import { message } from "./outcomes";
 
-const executable = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
+export const bundled = "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex";
 const id = z.string().min(1);
 const result = z.object({
   data: z.tuple([
     z.object({
+      cwd: id,
       errors: z.array(z.unknown()).length(0),
       hooks: z.array(
         z.object({
+          handlerType: z.literal("command"),
           eventName: id,
           command: id,
+          source: id,
           sourcePath: id,
-          enabled: z.literal(true),
+          enabled: z.boolean(),
           async: z.boolean(),
           trustStatus: id,
           key: id,
@@ -39,8 +42,17 @@ const defaults = z.object({
   }),
 });
 
-async function inspect(dir: string, checkDefaults: boolean) {
-  const cwd = join(dir, "project");
+type Hooks = z.infer<typeof result>["data"][0]["hooks"];
+export async function withLocalHooks<T>(
+  executable: string,
+  dir: string,
+  cwd: string,
+  run: (
+    hooks: Hooks,
+    request: (method: string, params: object) => Promise<unknown>,
+    receive: () => Promise<z.infer<typeof message>>,
+  ) => Promise<T>,
+) {
   const server = spawn(executable, ["app-server", "--stdio"], {
     cwd,
     env: { HOME: dir, CODEX_HOME: join(dir, "codex"), PATH: "/usr/bin:/bin" },
@@ -56,31 +68,30 @@ async function inspect(dir: string, checkDefaults: boolean) {
   const lines = reader[Symbol.asyncIterator]();
   const send = (method: string, params: object, id?: number) =>
     server.stdin.write(JSON.stringify({ method, params, id }) + "\n");
-  async function response(expected: number) {
+  async function receive() {
+    const row = await lines.next();
+    if (row.done) throw Error();
+    return message.parse(JSON.parse(row.value));
+  }
+  let id = 0;
+  async function request(method: string, params: object) {
+    send(method, params, ++id);
     for (;;) {
-      const row = await lines.next();
-      if (row.done) throw Error();
-      const m = message.parse(JSON.parse(row.value));
+      const m = await receive();
       if (m.id === undefined) continue;
-      if (m.error || m.method || m.id !== expected) throw Error();
+      if (m.error || m.method || m.id !== id) throw Error();
       return m.result;
     }
   }
   try {
-    send(
-      "initialize",
-      { clientInfo: { name: "router_desktop", version }, capabilities: { experimentalApi: true } },
-      1,
-    );
-    await response(1);
+    await request("initialize", {
+      clientInfo: { name: "router_desktop", version },
+      capabilities: { experimentalApi: true },
+    });
     send("initialized", {});
-    send("hooks/list", { cwds: [cwd] }, 2);
-    const list = result.parse(await response(2)).data[0].hooks;
-    if (checkDefaults) {
-      send("config/read", { cwd }, 3);
-      defaults.parse(await response(3));
-    }
-    return list;
+    const entry = result.parse(await request("hooks/list", { cwds: [cwd] })).data[0];
+    if (entry.cwd !== cwd) throw Error();
+    return await run(entry.hooks, request, receive);
   } finally {
     reader.close();
     server.stdin.end();
@@ -90,7 +101,75 @@ async function inspect(dir: string, checkDefaults: boolean) {
   }
 }
 
-async function check(mode: InstallMode, existing: boolean) {
+function inspect(executable: string, dir: string, cwd: string, checkDefaults = false) {
+  return withLocalHooks(executable, dir, cwd, async (list, request) => {
+    if (checkDefaults) defaults.parse(await request("config/read", { cwd }));
+    return list;
+  });
+}
+
+// Report the engine's behavior rather than requiring it to ignore local hooks
+// forever. Identical commands can point at two different project files.
+async function worktreeSources(executable: string) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "router-worktree-")));
+  const main = join(dir, "main");
+  const linked = join(dir, "linked");
+  const home = join(dir, "codex");
+  const git = (...args: string[]) => {
+    const proc = Bun.spawnSync(["/usr/bin/git", "-c", "core.hooksPath=/dev/null", ...args], {
+      cwd: dir,
+      env: { HOME: dir, PATH: "/usr/bin:/bin" },
+    });
+    if (proc.exitCode !== 0) throw Error();
+  };
+  async function source() {
+    const list = await inspect(executable, dir, linked);
+    if (!list.length) return "missing";
+    if (list.length > 1) return "multiple";
+    const entry = list[0];
+    if (
+      entry?.eventName !== "userPromptSubmit" ||
+      entry.command !== routerCommand + " hook" ||
+      entry.source !== "project"
+    )
+      throw Error();
+    if (entry.sourcePath === join(main, hooks)) return "main";
+    if (entry.sourcePath === join(linked, hooks)) return "linked";
+    throw Error();
+  }
+  try {
+    mkdirSync(home, { mode: 0o700 });
+    git("init", "-q", main);
+    git(
+      "-C",
+      main,
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "commit",
+      "--allow-empty",
+      "-qm",
+      "fixture",
+    );
+    git("-C", main, "worktree", "add", "-q", "--detach", linked);
+    writeFileSync(
+      join(home, "config.toml"),
+      [main, linked]
+        .map((path) => `[projects.${JSON.stringify(path)}]\ntrust_level="trusted"\n`)
+        .join(""),
+    );
+    install(main, "personal");
+    install(linked, "personal");
+    const both = await source();
+    remove(main);
+    return { both, linkedOnly: await source() };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+async function check(executable: string, mode: InstallMode, existing: boolean) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "router-desktop-")));
   const cwd = join(dir, "project"),
     home = join(dir, "codex");
@@ -99,7 +178,8 @@ async function check(mode: InstallMode, existing: boolean) {
   const path = join(cwd, source);
   const original = '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"true"}]}]}}\n';
   async function routerHooks(installed: boolean) {
-    const list = await inspect(dir, installed);
+    const list = await inspect(executable, dir, cwd, installed);
+    if (list.some((hook) => !hook.enabled || hook.source !== "project")) throw Error();
     if (!existing) return list;
     const other = list.filter((h) => h.eventName === "sessionStart");
     if (
@@ -119,7 +199,7 @@ async function check(mode: InstallMode, existing: boolean) {
       writeFileSync(join(cwd, hooks), original);
     }
     install(cwd, mode);
-    if ((await inspect(dir, false)).length) throw Error();
+    if ((await inspect(executable, dir, cwd)).length) throw Error();
     const project = `[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`;
     writeFileSync(trust, project);
     const submission = z.object({
@@ -133,14 +213,46 @@ async function check(mode: InstallMode, existing: boolean) {
     submission.parse(first[0]);
     // Approve only the exact submission command in this temporary Codex home.
     const entry = first[0];
-    writeFileSync(
-      trust,
+    const approved =
       project +
-        `[hooks.state.${JSON.stringify(entry.key)}]\ntrusted_hash = ${JSON.stringify(entry.currentHash)}\n`,
-    );
+      `[hooks.state.${JSON.stringify(entry.key)}]\ntrusted_hash = ${JSON.stringify(entry.currentHash)}\n`;
+    writeFileSync(trust, approved);
     const trusted = await routerHooks(true);
     if (trusted.length !== 1 || trusted[0]?.trustStatus !== "trusted") throw Error();
     submission.parse(trusted[0]);
+    if (mode === "personal" && !existing) {
+      // Exercise failure cases in a fresh installation before adding the observer.
+      const read = () => inspect(executable, dir, cwd);
+      writeFileSync(trust, approved + "enabled = false\n");
+      const disabled = await read();
+      if (disabled.length !== 1 || disabled[0]?.enabled || disabled[0]?.trustStatus !== "trusted")
+        throw Error();
+      submission.parse(disabled[0]);
+      writeFileSync(trust, "[features]\nhooks = false\n" + approved);
+      if ((await read()).length) throw Error();
+      writeFileSync(trust, approved);
+
+      const installed = readFileSync(path, "utf8");
+      writeFileSync(path, installed.replace("Selecting Codex worker", "Changed message"));
+      const changed = await read();
+      if (changed.length !== 1 || changed[0]?.trustStatus !== "modified") throw Error();
+      submission.parse(changed[0]);
+      writeFileSync(path, installed);
+
+      const userHooks = join(home, "hooks.json");
+      writeFileSync(userHooks, installed);
+      const duplicate = await read();
+      if (
+        duplicate.length !== 2 ||
+        duplicate.some(
+          (hook) => hook.command !== entry.command || hook.eventName !== entry.eventName,
+        ) ||
+        !duplicate.some((hook) => hook.source === "user" && hook.sourcePath === userHooks) ||
+        !duplicate.some((hook) => hook.source === "project" && hook.sourcePath === path)
+      )
+        throw Error();
+      rmSync(userHooks);
+    }
     setHistory(cwd, true);
     setExecution(cwd, true);
     const both = await routerHooks(true);
@@ -165,12 +277,16 @@ async function check(mode: InstallMode, existing: boolean) {
 }
 
 if (import.meta.main) {
-  if (process.argv.length !== 3 || process.argv[2] !== "--offline") {
-    console.error("Usage: bun --no-env-file tests/desktop.ts --offline");
+  const args = process.argv.slice(2);
+  const cli = args.length === 2 && args[1] === "--cli";
+  if (args[0] !== "--offline" || (args.length !== 1 && !cli)) {
+    console.error("Usage: bun --no-env-file tests/desktop.ts --offline [--cli]");
     process.exitCode = 1;
   } else {
-    let stage = "bundled executable";
+    let stage = cli ? "CLI executable" : "bundled executable";
     try {
+      const executable = cli ? Bun.which("codex") : bundled;
+      if (!executable) throw Error();
       const build = Bun.spawnSync([executable, "--version"], {
         env: { PATH: "/usr/bin:/bin" },
         stderr: "pipe",
@@ -184,14 +300,23 @@ if (import.meta.main) {
       for (const mode of ["team", "personal"] as const)
         for (const existing of [false, true]) {
           stage = mode + (existing ? " with existing hooks" : " with no existing hooks");
-          checked.push(await check(mode, existing));
+          checked.push(await check(executable, mode, existing));
         }
+      stage = "linked worktree";
+      const worktree = await worktreeSources(executable);
       console.log(
-        JSON.stringify({ engine, checked, desktopUI: "unchecked", workerExecution: "unchecked" }),
+        JSON.stringify({
+          engine,
+          checked,
+          hookChecks: ["disabled", "hooksOff", "modified", "duplicate"],
+          worktree,
+          desktopUI: "unchecked",
+          workerExecution: "unchecked",
+        }),
       );
     } catch {
       console.error(
-        `Desktop engine check failed (${stage}). Check the ChatGPT app installation and project hook discovery.`,
+        `Hook discovery check failed (${stage}). Check the Codex installation and project hooks.`,
       );
       process.exitCode = 1;
     }

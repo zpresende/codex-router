@@ -103,12 +103,20 @@ export type ProjectPaths = ReturnType<typeof projectPaths>;
 // Paths alone survive a replacement checkout. A linked worktree also has a
 // .git file whose target may be replaced independently of the worktree.
 export function checkoutIdentity({ root, gitDir }: ProjectPaths) {
-  const paths = new Set([root, join(root, ".git"), gitDir]);
+  const entry = join(root, ".git");
+  const paths = new Set([root, entry, gitDir]);
   return JSON.stringify(
     [...paths].map((path) => {
       const stat = lstatSync(path, { bigint: true });
       if (stat.isSymbolicLink())
         throw new RouterError("Expected a checkout without symbolic links.");
+      // Git can rewrite a worktree pointer without replacing its inode.
+      // Check the binding to the original Git lookup, including relative paths.
+      if (path === entry && stat.isFile()) {
+        const pointer = /^gitdir: (.+?)[\r\n]*$/.exec(readFileSync(path, "utf8"))?.[1];
+        if (!pointer || realpathSync(resolve(root, pointer)) !== gitDir)
+          throw new RouterError("Git metadata changed. Check codex-router status and try again.");
+      }
       return [path, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
     }),
   );
@@ -197,8 +205,51 @@ export function metadataDirectory(project: ProjectPaths) {
   return gitDir;
 }
 
+// One private marker per checkout, even for Team installs. Never interpret
+// unexpected contents as permission to resume sending prompts.
+const pauseFile = "codex-router-paused";
+const pauseText = "Codex Router paused\n";
+export const resumeHint =
+  "Routing is paused in this checkout. Run codex-router resume to restore routing.";
+
+export function isPaused(project: ProjectPaths) {
+  const stat = lstatSync(join(project.gitDir, pauseFile), { throwIfNoEntry: false });
+  if (!stat) return false;
+  if (
+    !stat.isFile() ||
+    stat.nlink !== 1 ||
+    stat.size !== pauseText.length ||
+    read(metadataDirectory(project), pauseFile) !== pauseText
+  )
+    throw new RouterError(
+      "Invalid codex-router-paused file in Git metadata. Inspect it before routing.",
+    );
+  return true;
+}
+
+export function setPaused(target: string, paused: boolean) {
+  const project = projectPaths(target);
+  const initial = projectStatus(project);
+  if (!initial.installed)
+    throw new RouterError("Routing is not installed. Run codex-router setup first.");
+  const changed = initial.paused !== paused;
+  if (changed) {
+    const identity = checkoutIdentity(project);
+    apply(
+      project,
+      [[pauseFile, paused ? null : pauseText, paused ? pauseText : null, 0o600]],
+      () => {
+        const current = projectPaths(target);
+        if (checkoutIdentity(current) !== identity || isPaused(current) !== paused)
+          throw new RouterError("The checkout changed. Check codex-router status.");
+      },
+    );
+  }
+  return { root: project.root, mode: initial.mode, paused, changed };
+}
+
 function fileRoot(project: ProjectPaths, name: string) {
-  return name === personalSettings || name.startsWith(backupPrefix)
+  return name === pauseFile || name === personalSettings || name.startsWith(backupPrefix)
     ? metadataDirectory(project)
     : project.root;
 }
@@ -459,6 +510,8 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
     );
   const shared = !personal && original !== null;
   const hookNotice = hookNotes(project, projectConfig, existingPrompt, inline, shared);
+  const paused = isPaused(project);
+  if (paused) hookNotice.push(resumeHint);
   const files = managedFiles(prior === null, mode, inline);
   const key = settingsName(mode);
   const saved = read(fileRoot(project, key), key);
@@ -510,6 +563,7 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
   return {
     project,
     mode,
+    paused,
     edits,
     createConfig: prior === null,
     hookNotice,
@@ -598,12 +652,14 @@ function commitInstall(plan: ReturnType<typeof planInstall>) {
     const checkedConfig = checkProjectConfig(root, current, checkInstructions(root, current));
     const prompt = checkHook(root, current);
     const notes = hookAdvice(project, checkedConfig, prompt, current);
+    if (isPaused(project)) notes.push(resumeHint);
     if (notes.join() !== plan.hookNotice.join())
       throw new RouterError("Project hooks changed. Run setup or init again.");
   });
   return {
     root,
     mode,
+    paused: plan.paused,
     settingsPath: settingsPath(project, mode),
     settingsAction: action,
     backupPath,
@@ -613,7 +669,9 @@ function commitInstall(plan: ReturnType<typeof planInstall>) {
     coordinator: createConfig
       ? "Sol Low default"
       : "Existing config preserved. Select Sol Low in Codex.",
-    next: "Run codex-router verify in the project to check hook approval and your first routed prompt.",
+    next: plan.paused
+      ? resumeHint
+      : "Run codex-router verify in the project to check hook approval and your first routed prompt.",
   };
 }
 
@@ -688,6 +746,7 @@ function removalPlan(target: string) {
     const after = withoutGuidance(before, info.createdAgentsFile);
     edits.push([agents, before, info.createdAgentsFile && !after ? null : after]);
   }
+  if (isPaused(project)) edits.push([pauseFile, pauseText, null]);
   return {
     project,
     edits,
@@ -794,14 +853,18 @@ export function setHistory(target: string, enabled: boolean) {
 export function routingConfig(
   project: ProjectPaths,
   cwd: string,
-): RoutingConfig & { mode: InstallMode } {
+  purpose: "live" | "hook" | "preview" = "live",
+): RoutingConfig & { mode: InstallMode; paused: boolean } {
   const { root } = project;
   const raw = read(root, manifest);
   if (raw === null)
     throw new RouterError(
       "Router is not installed. Run codex-router status and review the project hook.",
     );
-  const { cfg } = installedConfig(project, parseManifest(raw));
+  const { cfg: settings } = installedConfig(project, parseManifest(raw));
+  const paused = isPaused(project);
+  if (paused && purpose === "live") throw new RouterError(resumeHint);
+  const cfg = { ...settings, paused };
   const paths = Object.keys(cfg.directoryContexts);
   if (!paths.length) return cfg;
   const dir = relative(realpathSync(root), realpathSync(cwd));
@@ -1006,7 +1069,7 @@ export function checkVisibility(root: string, info: Installation) {
 export function status(target: string) {
   return projectStatus(projectPaths(target));
 }
-function projectStatus(project: ProjectPaths) {
+export function projectStatus(project: ProjectPaths) {
   const { root } = project;
   const info = installationInfo(root);
   if (!info) return { root, installed: false as const };
@@ -1017,6 +1080,7 @@ function projectStatus(project: ProjectPaths) {
     settingsPath: settingsPath(project, cfg.mode),
     ignoredTeamFiles: checkVisibility(root, info),
     installed: true as const,
+    paused: isPaused(project),
     filesPresent: true,
     workers: workers.length,
     history: cfg.history,

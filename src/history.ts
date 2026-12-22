@@ -1,6 +1,7 @@
 import {
   configuration,
   installationInfo,
+  isPaused,
   metadataDirectory,
   observesExecution,
   type ProjectPaths,
@@ -86,6 +87,7 @@ export function recordExecution(
 function historyState(project: ProjectPaths): {
   history: "on" | "off" | "uninstalled" | "unknown";
   execution: boolean;
+  paused?: boolean;
 } {
   try {
     const info = installationInfo(project.root);
@@ -93,11 +95,72 @@ function historyState(project: ProjectPaths): {
     return {
       history: configuration(project, info.mode).history ? "on" : "off",
       execution: observesExecution(info),
+      paused: isPaused(project),
     };
   } catch {
     // A damaged installation must not make retained metrics inaccessible.
     return { history: "unknown", execution: false };
   }
+}
+
+const profileSchema = () => z.enum(workers.map(({ name }) => name));
+const timestamp = () => z.string().regex(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/);
+const observationSchema = () =>
+  z.object({
+    role: profileSchema(),
+    model: z.enum([...models, "other", "mixed"]),
+    created_at: timestamp(),
+  });
+
+function hasWorkerTurns(db: Database) {
+  return db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_turns'").get();
+}
+
+function compareModel(turn: z.infer<ReturnType<typeof observationSchema>>) {
+  return {
+    ...turn,
+    modelMatchesRole:
+      turn.model === "other" || turn.model === "mixed"
+        ? null
+        : worker(turn.role).model === turn.model,
+  };
+}
+
+// Read only the two independent feeds. Filter before limiting so manual tests,
+// retries and legacy rows cannot displace the last recorded prompt.
+export function recentActivity(project: ProjectPaths) {
+  return load(location(project), (db) => {
+    const promptSelections =
+      db && hasSource(db)
+        ? z
+            .array(
+              z.object({
+                created_at: timestamp(),
+                worker: profileSchema(),
+                latency_ms: z.int().nonnegative(),
+              }),
+            )
+            .parse(
+              db
+                .query(`SELECT created_at, worker, latency_ms FROM routes
+          WHERE source='hook' AND retry=0 ORDER BY id DESC LIMIT 3`)
+                .all(),
+            )
+        : [];
+    const workerObservations =
+      db && hasWorkerTurns(db)
+        ? z
+            .array(observationSchema())
+            .parse(
+              db
+                .query(`SELECT created_at,role,model FROM worker_turns
+          ORDER BY rowid DESC LIMIT 3`)
+                .all(),
+            )
+            .map(compareModel)
+        : [];
+    return { promptSelections, workerObservations };
+  });
 }
 
 function readStats(
@@ -108,7 +171,7 @@ function readStats(
 ) {
   if (!db) return { groups: [], recent: [], observed: [], turns: 0 };
   const count = z.int().nonnegative();
-  const profile = z.enum(workers.map(({ name }) => name));
+  const profile = profileSchema();
   const group = z.object({
     worker: profile,
     requests: count,
@@ -120,7 +183,7 @@ function readStats(
     known_input_tokens: count.nullable(),
   });
   const entry = z.object({
-    created_at: z.string().regex(/^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d$/),
+    created_at: timestamp(),
     worker: profile,
     latency_ms: count,
     input_tokens: count.nullable(),
@@ -153,14 +216,8 @@ function readStats(
       ${from} ORDER BY id DESC LIMIT 10`)
           .all(since, until),
       );
-  const hasTurns = db
-    .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_turns'")
-    .get();
-  const turn = z.object({
-    role: profile,
-    model: z.enum([...models, "other", "mixed"]),
-    created_at: entry.shape.created_at,
-  });
+  const hasTurns = hasWorkerTurns(db);
+  const turn = observationSchema();
   const where = `FROM worker_turns ${range}`;
   const observed =
     hasTurns && details
@@ -248,13 +305,7 @@ export function stats(project: ProjectPaths, days?: number) {
   return {
     ...historyState(project),
     workerTurns: turns,
-    recentWorkerTurns: observed.map((turn) => ({
-      ...turn,
-      modelMatchesRole:
-        turn.model === "other" || turn.model === "mixed"
-          ? null
-          : worker(turn.role).model === turn.model,
-    })),
+    recentWorkerTurns: observed.map(compareModel),
     days: days ?? null,
     since_utc: since,
     ...summarize(groups),

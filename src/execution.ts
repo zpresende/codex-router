@@ -7,6 +7,7 @@ import {
   checkHook,
   configuration,
   installationInfo,
+  isPaused,
   observesExecution,
   projectPaths,
 } from "./project";
@@ -34,6 +35,7 @@ export function observe(raw: string) {
     const { cwd, session_id, thread_id, turn_id, agent_id, agent_type, model } = event.data;
     if (thread_id !== agent_id || thread_id === session_id) return;
     const project = projectPaths(cwd);
+    if (isPaused(project)) return;
     const info = installationInfo(project.root);
     // A background hook may arrive after an opt-out or removal.
     if (!info || !observesExecution(info)) return;

@@ -51,11 +51,36 @@ function matchChoice(choices: Choices, value: string) {
   return { index, text: prefix?.slice(0, token.length) };
 }
 
-export async function ask(message: string, title: string, choices?: Choices, initial = 0) {
+export function ask(
+  message: string,
+  title: string,
+  choices?: Choices,
+  initial?: number,
+): Promise<string>;
+export function ask(
+  message: string,
+  title: string,
+  choices: Choices,
+  initial: number,
+  until: AbortSignal,
+): Promise<string | undefined>;
+export async function ask(
+  message: string,
+  title: string,
+  choices?: Choices,
+  initial = 0,
+  until?: AbortSignal,
+) {
   const { createInterface } = await import("node:readline/promises");
+  if (until?.aborted) return;
   const input = process.stdin;
   const output = process.stderr;
-  const { bold, accent, muted, paragraph } = terminal(output);
+  const { bold, accent, muted, paragraph, width } = terminal(output);
+  // Keep the menu on one line per option so arrow-key redraws stay aligned.
+  const shortcutWidth =
+    choices && width < 40
+      ? Math.max(...choices.map(([answers]) => (answers[0]?.length ?? 0) + 3))
+      : 10;
   const rl = createInterface({ input, terminal: true, historySize: 0 });
   const controller = new AbortController();
   const cursor = process.env.TERM !== "dumb";
@@ -77,7 +102,7 @@ export async function ask(message: string, title: string, choices?: Choices, ini
       if (!cursor && !text) text = label ?? "";
       if (highlighted === undefined || (cursor && highlighted !== index)) {
         const rows = choices.map(([answers, description], i) => {
-          const shortcut = ("[" + answers[0] + "]").padEnd(10);
+          const shortcut = ("[" + answers[0] + "]").padEnd(shortcutWidth);
           return cursor && index === i
             ? "  " + accent("❯ " + shortcut) + bold(description)
             : "    " + muted(shortcut) + description;
@@ -124,7 +149,8 @@ export async function ask(message: string, title: string, choices?: Choices, ini
     output.write(`\n  ${bold(title)}\n${paragraph(message)}\n`);
     if (!choices) output.write("  " + accent("›") + " ");
     render("");
-    const answer = await rl.question("", { signal: controller.signal });
+    const signal = until ? AbortSignal.any([controller.signal, until]) : controller.signal;
+    const answer = await rl.question("", { signal });
     render(answer, true);
     if (!choices) return answer.trim();
     // Only accept the same exact shortcut the menu showed as valid.
@@ -133,6 +159,8 @@ export async function ask(message: string, title: string, choices?: Choices, ini
     if (result === undefined) throw new RouterError("Invalid choice. Cancelled.");
     return result;
   } catch (error) {
+    // An external event advances the guide without submitting a menu choice.
+    if (until?.aborted) return;
     if (error instanceof RouterError) throw error;
     throw new RouterError("Cancelled.");
   } finally {
@@ -177,6 +205,7 @@ export function help() {
     "",
     "  " + bold("Get started"),
     row("demo [--json]", "Explore offline scenarios without an API key"),
+    row("playground", "Edit sample prompts or try your own without running workers"),
     row("setup [path]", "Choose an API key and optionally enable routing"),
     row("setup --shared", "Set the default API key for your projects"),
     row("verify [--json] [path]", "Walk through your first routed prompt"),
@@ -192,8 +221,14 @@ export function help() {
     row("init --reuse-settings", "Reinstall with existing settings for the selected mode"),
     row("init --reset-settings", "Back up existing settings and start with defaults"),
     row("status [path]", "Check the installation and worker profiles"),
+    row("pause [path]", "Handle new prompts directly in this checkout"),
+    row("resume [path]", "Restore routing for new prompts here"),
     row("history on|off [path]", "Start or stop local history"),
     row("execution on|off [path]", "Add or remove the worker activity hook"),
+    row(
+      "activity [--watch | --json] [path]",
+      "See prompt selections and separate worker observations",
+    ),
     row("stats [--days N] [--json] [path]", "Review selections and Decisions usage"),
     row(
       "stats --compare [--days N] [--json] [path]",
@@ -259,7 +294,7 @@ type Result = NonNullable<Awaited<ReturnType<typeof main>>>;
 export function formatResult(result: Result, forceJson = false) {
   const json = () => JSON.stringify(result, null, 2);
   if (forceJson || !process.stdout.isTTY) return json();
-  const { header, muted, success, next, error, bold, paragraph } = terminal(process.stdout);
+  const { header, muted, success, next, error, bold, paragraph, width } = terminal(process.stdout);
   if ("updateAvailable" in result) {
     const { current, latest, updated, updateAvailable, linked } = result;
     const lines = [header("Update")];
@@ -343,6 +378,29 @@ export function formatResult(result: Result, forceJson = false) {
       "",
     ].join("\n");
   }
+  if ("changed" in result && "paused" in result) {
+    return [
+      header("Routing"),
+      paragraph(JSON.stringify(result.root)),
+      "",
+      success(
+        result.paused
+          ? result.changed
+            ? "Routing paused."
+            : "Routing is already paused."
+          : result.changed
+            ? "Routing resumed."
+            : "Routing is already enabled.",
+      ),
+      paragraph(
+        result.paused
+          ? "New prompts stay with the main chat. The router skips Decisions. Work already started can finish."
+          : "New prompts and applicable notes can go to Decisions and use API credits. Check hook approval in /hooks.",
+      ),
+      next(result.paused ? "codex-router resume" : "codex-router pause"),
+      "",
+    ].join("\n");
+  }
   if ("changed" in result && "execution" in result) {
     return [
       header("Worker activity"),
@@ -355,7 +413,7 @@ export function formatResult(result: Result, forceJson = false) {
         : []),
       next(
         result.execution
-          ? "Run codex-router stats after a routed prompt."
+          ? "Follow local records with codex-router activity --watch."
           : "Previous observations remain available in codex-router stats.",
       ),
       "",
@@ -374,7 +432,7 @@ export function formatResult(result: Result, forceJson = false) {
         : []),
       next(
         result.history
-          ? "Review future selections with codex-router stats."
+          ? "Review future selections with codex-router activity."
           : "Previous records remain available in codex-router stats.",
       ),
       "",
@@ -398,70 +456,89 @@ export function formatResult(result: Result, forceJson = false) {
     ...(result.settingsAction === "reuse" ? [success("Reused existing settings.")] : []),
     ...(result.backupPath ? [field("Backup", JSON.stringify(result.backupPath))] : []),
   ];
-  const nextSteps = () => [
-    "",
-    "  " + bold("Check your first prompt"),
-    next("Run codex-router verify in this project."),
-    paragraph(
-      "The guide starts offline. Review /hooks in Codex, then choose whether to try a prompt and check the worker.",
-    ),
-  ];
+  const nextSteps = (paused: boolean) =>
+    paused
+      ? [
+          "",
+          paragraph("Routing is paused in this checkout. New prompts stay with the main chat."),
+          next("codex-router resume"),
+        ]
+      : [
+          "",
+          "  " + bold("Next · Verify in this project"),
+          next("codex-router verify"),
+          paragraph("The guide starts offline. In Codex, approve only trusted hooks in /hooks."),
+          paragraph("You can then choose whether to test a live prompt and check the worker."),
+        ];
   if ("setup" in result) {
     const { source, verified } = result.setup;
     const key =
       source === "DECISIONS_API_KEY"
         ? source
         : (source === "project" ? "This project" : "Default") + " · macOS Keychain";
-    const installed = result.routing === "installed" || result.routing === "existing";
-    const lines = [
-      header(installed ? "Setup complete" : "API key setup complete"),
+    const keyDetails = [
       field("API key", key),
       field("Key test", verified ? "Verified" : "Skipped"),
-    ];
-    const keyReminder =
-      source === "DECISIONS_API_KEY"
+      ...(source === "DECISIONS_API_KEY"
         ? [muted(paragraph("Make sure Codex can read DECISIONS_API_KEY in its environment."))]
-        : [];
+        : []),
+    ];
+    const lines: string[] = [];
     if (result.routing === "unchanged" || result.routing === "source") {
       lines.push(
+        header("API key setup complete"),
+        ...keyDetails,
         field(
           "Routing",
           result.routing === "source" ? "Off in the router source checkout" : "No project changes",
         ),
-        ...keyReminder,
         "",
         next("To enable routing, run codex-router setup in a Git project."),
       );
     } else if (result.routing === "off" || result.routing === "cancelled") {
       lines.push(
-        field("Routing", "Off"),
-        ...keyReminder,
+        header("Project setup"),
+        field("Routing", bold("Off")),
+        ...keyDetails,
         "",
-        paragraph("To enable routing later, run an available command at the project root."),
-        ...(result.available.includes("personal")
-          ? [next("codex-router init --personal   Only for this checkout")]
-          : []),
-        ...(result.available.includes("team")
-          ? [next("codex-router init --team       Review changes in Git")]
-          : []),
+        paragraph("No routing hook was installed. Enable it later from the project root."),
+        ...result.available.map((mode) => {
+          const command = "codex-router init --" + mode;
+          const label = mode === "personal" ? "Only for this checkout" : "Review changes in Git";
+          return width >= 60
+            ? next(command.padEnd(31) + muted(label))
+            : muted(paragraph(label)) + "\n" + next(command);
+        }),
       );
     } else {
       const { project } = result;
       lines.push(
-        field("Routing", result.routing === "existing" ? "Already installed" : "Installed"),
+        header("Setup complete"),
+        field(
+          "Routing",
+          bold(
+            project.paused
+              ? "Paused"
+              : result.routing === "existing"
+                ? "Already installed"
+                : "Installed",
+          ),
+        ),
         ...mode(project.mode, project.ignoredTeamFiles),
-        field("Workers", project.workers),
-        field("Settings", JSON.stringify(project.settingsPath)),
-        field("History", state(project.history)),
-        field("Execution hook", state(project.execution)),
-        field("Follow-ups", state(project.followUps)),
+        ...keyDetails,
+        field("Subagent profiles", project.workers),
       );
       if (result.routing === "installed")
         lines.push(
           field("Coordinator", result.project.coordinator),
           ...settingsResult(result.project),
         );
-      lines.push(...keyReminder, ...nextSteps());
+      lines.push(
+        paragraph(
+          `History ${state(project.history)} · Worker tracking ${state(project.execution)} · Follow-ups ${state(project.followUps)}`,
+        ),
+        ...nextSteps(project.paused),
+      );
     }
     return lines.join("\n") + "\n";
   }
@@ -471,23 +548,32 @@ export function formatResult(result: Result, forceJson = false) {
       lines.push(
         ...mode(result.mode, result.ignoredTeamFiles),
         field("Settings", JSON.stringify(result.settingsPath)),
-        field("Workers", result.workers),
+        field("Subagent profiles", result.workers),
         field("Route updates", state(result.showRoute)),
+        field("Expected hook", result.hookPath),
         field("History", state(result.history)),
-        field("Execution hook", state(result.execution)),
+        field("Worker hook", state(result.execution)),
         field("Follow-ups", state(result.followUps)),
         field("Project note", state(result.contextConfigured)),
         field("Directory notes", result.directoryContexts),
         "",
-        success("Routing is installed."),
+        success(result.paused ? "Routing is paused in this checkout." : "Routing is installed."),
         ...result.hookNotice.map(paragraph),
-        next(result.hookTrust),
-        next("Run codex-router verify for a guided first prompt."),
+        next(result.hookTrust + ". Local checks cannot verify approval."),
         next(
-          result.history
-            ? "Run codex-router stats to review selections."
-            : "Use codex-router history on to record local metrics.",
+          result.paused
+            ? "Run codex-router resume to restore routing."
+            : "Run codex-router verify for a guided first prompt.",
         ),
+        ...(!result.paused
+          ? [
+              next(
+                result.history
+                  ? "Run codex-router activity --watch to follow local records."
+                  : "Use codex-router history on to record local metrics.",
+              ),
+            ]
+          : []),
       );
     } else {
       lines.push("", "  Routing is not installed.", next("Run codex-router setup to get started."));
@@ -499,12 +585,12 @@ export function formatResult(result: Result, forceJson = false) {
       header("Installation"),
       success("Installed routing for " + JSON.stringify(result.root)),
       ...mode(result.mode, result.ignoredTeamFiles),
-      field("Workers", result.workers),
+      field("Subagent profiles", result.workers),
       field("Settings", JSON.stringify(result.settingsPath)),
       field("Coordinator", result.coordinator),
       ...result.hookNotice.map(paragraph),
       ...settingsResult(result),
-      ...nextSteps(),
+      ...nextSteps(result.paused),
       "",
     ].join("\n");
   if ("canInstall" in result)

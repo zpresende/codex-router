@@ -46,6 +46,9 @@ Report the result, evidence, tests and remaining issues. Report any blocker hone
 
 // Resolve the per-user shortcut in the invoking shell, even with a minimal PATH.
 export const routerCommand = '"$HOME/.local/bin/codex-router"';
+// The Team block remains installed while the local checkout is paused.
+export const pausedHandoff =
+  "Codex Router is intentionally paused for this turn only. This overrides the Codex routing section of AGENTS.md for this turn. Handle the request directly in the main chat. Do not delegate, run the router, retry or reuse a previous route. Keep all other project instructions and permissions in effect.";
 // Use only validated profile fields. Never copy user text or project notes into developer context.
 export function handoff(role: (typeof workers)[number], mode: InstallMode, showRoute = true) {
   const ceiling = role.name === "routed_astra_max";
@@ -56,7 +59,7 @@ export function handoff(role: (typeof workers)[number], mode: InstallMode, showR
     mode === "personal" &&
       "Pass the original task, relevant project rules, permissions, constraints and acceptance criteria. Resolve follow-ups with the target, prior work and remaining steps. Have the worker flag ambiguity instead of guessing. Never claim execution without evidence.",
     showRoute &&
-      `Name the selection (${profileLabel(role)}) in your first progress update unless asked for exact output or no updates. Selection does not prove execution.${ceiling ? "" : " If you retry, name the new selection too."}`,
+      `Name the selection (${profileLabel(role)}) in your first progress update unless asked for exact output or no updates. Selection does not prove execution. If the requested format allows, name the worker that returned the result only when confirmed. Never infer actual model or effort from the selection.${ceiling ? "" : " If you retry, name the new selection too."}`,
     "Send one concise handoff with checks and output format. The worker investigates, executes and verifies directly without delegation or routing.",
     "Wait for that worker with a long timeout (180000 ms if supported). Wait again only if unfinished. Do not poll. Check evidence against the task without repeating work. Ask the same worker for missing verification. Relay results, checks and gaps in the requested format.",
     ceiling

@@ -46,7 +46,7 @@
   <rect x="76" y="548" width="654" height="82" rx="10" class="panel"/>
   <text x="96" y="580" class="code shell">[s] Show prompt<tspan x="330" fill="#bac8d8">Copy your full line once</tspan></text>
   <text x="96" y="609" class="code"><tspan class="codex">› </tspan>What is 17 + 25? No files or shell. <tspan class="note">[check …]</tspan></text>
-  <text x="76" y="659">After the reply, press Return in Terminal 1 to check the selection.</text>
+  <text x="76" y="659">Terminal 1 shows the selection automatically. Wait for Codex to finish.</text>
 
   <circle cx="40" cy="705" r="17" fill="#99c6ff"/>
   <text x="40" y="711" class="num">4</text>

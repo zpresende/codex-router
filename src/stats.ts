@@ -113,7 +113,7 @@ export function formatStats(report: StatsReport, ui: Style, view?: StatsView) {
       ? "unknown"
       : !execution
         ? "off"
-        : history === "on"
+        : history === "on" && !report.paused
           ? "configured"
           : "paused";
   const lines = [
@@ -122,14 +122,15 @@ export function formatStats(report: StatsReport, ui: Style, view?: StatsView) {
   ];
   const section = (name: string) => lines.push("", bold(paragraph(name)));
   const hint = (text: string) => lines.push(muted(paragraph(text)));
-  if (history === "off") hint("Run codex-router history on to record future selections.");
+  if (report.paused) hint("Routing paused. Run codex-router resume to restore routing.");
+  else if (history === "off") hint("Run codex-router history on to record future selections.");
   if (history === "uninstalled") hint("Run codex-router setup to enable routing.");
   if (history === "unknown") hint("Recording settings could not be read. Run codex-router doctor.");
 
   if (!t.requests && view !== "workers") {
     section(days ? "No selections in this period." : "No selections recorded yet.");
     if (days) hint(view ? "Choose a longer time range." : "Run codex-router stats for all time.");
-    else if (history === "on")
+    else if (history === "on" && !report.paused)
       hint("After a routed prompt, check here again. Use codex-router verify to check the hook.");
   }
   if (t.requests && (!view || view === "overview")) {
@@ -218,7 +219,7 @@ export function formatStats(report: StatsReport, ui: Style, view?: StatsView) {
       hint(
         "These turns are separate from selections. The hook cannot verify effort or task success.",
       );
-    } else if (execution && history === "on")
+    } else if (execution && history === "on" && !report.paused)
       hint("No worker turns observed in this period. Check approval in /hooks.");
     else hint("No worker turns observed in this period.");
   }
@@ -227,6 +228,7 @@ export function formatStats(report: StatsReport, ui: Style, view?: StatsView) {
   }
   if (
     (view === "workers" || (!view && (t.requests || workerTurns))) &&
+    !report.paused &&
     !execution &&
     history === "on"
   )
@@ -254,7 +256,15 @@ export function formatComparison(report: ReturnType<typeof compareUsage>, ui: St
     lines.push(muted(paragraph("Recording settings could not be read. Run codex-router doctor.")));
   if (report.history === "uninstalled")
     lines.push(muted(paragraph("Routing uninstalled. Showing retained records.")));
-  if (report.history === "off")
+  if (report.paused)
+    lines.push(
+      muted(
+        paragraph(
+          "Routing paused. Showing retained records. Run codex-router resume to restore routing.",
+        ),
+      ),
+    );
+  else if (report.history === "off")
     lines.push(
       muted(paragraph("History is off. Run codex-router history on to record future selections.")),
     );

@@ -126,7 +126,7 @@ if [[ -d "$source_dir/.git" ]]; then
   git -C "$stage" remote remove origin
 else
   cd "$source_dir"
-  cp -R package.json tsconfig.json README.md CHANGELOG.md LICENSE AGENTS.md .gitignore .oxlintrc.json .oxfmtrc.json src tests scripts docs "$stage/"
+  cp -R package.json bun.lock tsconfig.json README.md CHANGELOG.md LICENSE AGENTS.md .gitignore .oxlintrc.json .oxfmtrc.json src tests scripts docs "$stage/"
   git -C "$stage" init -q -b main
 fi
 cd "$stage"
@@ -135,7 +135,7 @@ if [[ -d "$source_dir/node_modules/zod" && -x "$source_dir/node_modules/.bin/tsc
   cp -R "$source_dir/node_modules" .
 else
   router_feedback '2/5' 'Installing dependencies with Bun'
-  bun install --ignore-scripts || stop_install "Could not install dependencies. Check the Bun output above."
+  bun install --frozen-lockfile --ignore-scripts || stop_install "Could not install dependencies. Check the Bun output above."
 fi
 router_feedback '3/5' 'Running offline checks. This can take a few minutes.'
 run_checks || stop_install "Offline checks failed. Review the output above before retrying."

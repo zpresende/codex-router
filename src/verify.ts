@@ -1,11 +1,30 @@
 import { profileLabel, RouterError, worker } from "./decision";
 import { doctor } from "./doctor";
-import { routerCommand } from "./installation";
+import { hash, routerCommand } from "./installation";
 import { startProbe } from "./probe";
-import { checkoutIdentity, projectPaths, status } from "./project";
+import {
+  checkoutIdentity,
+  configuration,
+  projectPaths,
+  projectStatus,
+  resumeHint,
+} from "./project";
 import { ask, terminal } from "./terminal";
 
 const command = routerCommand + " hook";
+
+// Public status deliberately omits note contents and request timeouts. Bind the
+// guide to all validated settings without exposing those values in its output.
+function verificationState(root: string) {
+  const project = projectPaths(root);
+  const local = projectStatus(project);
+  if (!local.installed) throw new RouterError("Routing changed. Run codex-router doctor.");
+  if (local.paused) throw new RouterError(resumeHint);
+  const revision = hash(
+    JSON.stringify([checkoutIdentity(project), local, configuration(project, local.mode)]),
+  );
+  return { project, local, revision };
+}
 
 export async function runVerify(target: string, json: boolean) {
   const interactive = !json && process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY;
@@ -20,14 +39,23 @@ export async function runVerify(target: string, json: boolean) {
     );
   }
   const local = await doctor(target);
-  const blockers = local.checks.filter((check) => check.status === "fail");
-  const warnings = local.checks.filter((check) => check.status === "warn");
+  // Pausing is intentional and healthy, but prevents a live verification.
+  const blockers = local.checks.filter(
+    (check) => check.status === "fail" || (local.paused && check.id === "routing"),
+  );
+  const warnings = local.checks.filter(
+    (check) => check.status === "warn" && check.id !== "routing",
+  );
+  const blocked = blockers.length > 0;
   const summary = {
-    status: !local.ok ? "blocked" : warnings.length ? "warning" : "passed",
+    status: blocked ? "blocked" : warnings.length ? "warning" : "passed",
     blockers: blockers.length,
     warnings: warnings.length,
   };
-  const retry = "Fix the local checks, then run codex-router verify again.";
+  const retry =
+    local.ok && local.paused
+      ? "Run codex-router resume, then run codex-router verify again."
+      : "Fix the local checks, then run codex-router verify again.";
   const review = "Review the warnings before trying a prompt in Codex.";
   const warningCount = `${warnings.length} warning${warnings.length === 1 ? "" : "s"}`;
   if (!interactive) {
@@ -39,7 +67,7 @@ export async function runVerify(target: string, json: boolean) {
           hookApproval: "unchecked",
           selection: null,
           workerExecution: "unchecked",
-          next: !local.ok
+          next: blocked
             ? retry
             : (warnings.length ? review + " " : "") +
               "Run codex-router verify in a terminal in this project.",
@@ -48,7 +76,7 @@ export async function runVerify(target: string, json: boolean) {
         2,
       ),
     );
-    if (!local.ok) process.exitCode = 1;
+    if (blocked) process.exitCode = 1;
     return;
   }
 
@@ -61,37 +89,33 @@ export async function runVerify(target: string, json: boolean) {
       warnings.length && warningCount,
     ].filter(Boolean);
     console.log(
-      "  " + bold([local.ok ? "Local checks" : "Verification blocked", ...counts].join(" · ")),
+      "  " + bold([blocked ? "Verification blocked" : "Local checks", ...counts].join(" · ")),
     );
     for (const check of [...blockers, ...warnings]) {
       console.log(
         check.status === "fail" ? error(check.message) : paragraph("!  " + check.message),
       );
-      if (check.fix) console.log(paragraph("→  " + check.fix));
+      if (check.fix && !(check.id === "routing" && local.ok))
+        console.log(paragraph("→  " + check.fix));
     }
   }
   const credentials = local.checks.find((check) => check.id === "credentials");
   if (credentials?.status === "skip") console.log(paragraph("Credential lookup skipped."));
   if (credentials?.status === "pass") console.log(paragraph(credentials.message));
   console.log(paragraph("No API request was sent."));
-  if (!local.ok || !local.root) {
+  if (blocked || !local.root) {
     console.log(next(retry));
     process.exitCode = 1;
     return;
   }
 
   const root = local.root;
-  const identity = checkoutIdentity(projectPaths(root));
-  const initial = status(root);
-  if (!initial.installed) throw new RouterError("Routing changed. Run codex-router doctor.");
+  const { local: initial, revision } = verificationState(root);
   const recheck = () => {
-    const project = projectPaths(root);
-    if (
-      checkoutIdentity(project) !== identity ||
-      JSON.stringify(status(root)) !== JSON.stringify(initial)
-    )
+    const current = verificationState(root);
+    if (current.revision !== revision)
       throw new RouterError("The checkout or installation changed. Restart codex-router verify.");
-    return project;
+    return current.project;
   };
   console.log(
     [
@@ -151,47 +175,56 @@ export async function runVerify(target: string, json: boolean) {
   }
 
   const probe = await startProbe(recheck());
-  let result: string | undefined;
+  let answer: string | undefined;
   try {
     console.log(
       [
         "",
-        "  " + bold("Copy this line into the new Codex chat once"),
+        "  " + bold("Copy this line exactly into the new Codex chat once"),
         "",
-        "  " + probe.prompt,
+        probe.prompt,
         "",
         paragraph(
           initial.showRoute
             ? "Look for the selected profile in the first progress update."
-            : "Route updates are off. You can still check the selection here.",
+            : "Route updates are off in Codex. The selection will still appear here.",
         ),
       ].join("\n"),
     );
-    while (!result) {
+    while (!probe.result()) {
       const action = await ask(
-        "After Codex replies, return here and press Return. Checking again uses no credits.",
-        "Check this prompt",
+        "The result will appear here automatically. Press Return for help.",
+        "Waiting for the routing result",
         [
-          [["c"], "Check result"],
+          [["h"], "Show help"],
           [["q"], "Stop checking"],
         ],
+        0,
+        probe.received,
       );
       if (action === "q") {
         console.log(paragraph("Stopped checking. Any prompt already submitted may still run."));
         return;
       }
-      recheck();
-      result = probe.result();
-      if (!result)
+      if (!probe.result()) {
+        recheck();
         console.log(
           paragraph(
-            "No matching hook result yet. Check /hooks and the exact prompt. Use the same checkout and Mac for both terminals. Check again here without resending the prompt.",
+            "No matching hook result yet. Check /hooks and the exact prompt. Use the same checkout and Mac for both terminals. Keep this guide open and avoid resending the prompt.",
           ),
         );
+      }
+    }
+    recheck();
+    const selection = probe.result();
+    if (selection && selection !== "blocked" && selection !== "duplicate") {
+      answer = await confirmWorker(selection, probe.duplicate);
+      recheck();
     }
   } finally {
     probe.close();
   }
+  const result = probe.result();
   if (result === "blocked" || result === "duplicate") {
     console.log(
       error(
@@ -204,25 +237,6 @@ export async function runVerify(target: string, json: boolean) {
     return;
   }
 
-  const role = worker(result);
-  console.log(
-    [
-      "",
-      success("The submission hook selected " + profileLabel(role) + "."),
-      paragraph(role.name + " · " + role.model + " · " + role.effort),
-      "",
-      "  " + bold("4  Check the worker in Codex"),
-      paragraph(
-        "Open /subagents in Codex and inspect the child task for this turn. Compare the worker, model and effort above. Check that the worker finished and returned 42. A selection alone cannot confirm execution.",
-      ),
-    ].join("\n"),
-  );
-  const answer = await ask("If any detail is hidden, choose Could not confirm.", "Worker result", [
-    [["u"], "Could not confirm"],
-    [["m"], "Matched and returned 42"],
-    [["n"], "No worker ran"],
-    [["d"], "Different or incomplete"],
-  ]);
   if (answer === "m") {
     console.log(success("You confirmed the selected worker ran and returned 42."));
     return;
@@ -236,5 +250,34 @@ export async function runVerify(target: string, json: boolean) {
           ? "Review the worker details, any escalation and errors in this turn. Run codex-router doctor to check worker definitions."
           : "Selection succeeded. Worker execution remains unconfirmed. Inspect the completed child task in Codex.",
     ),
+  );
+}
+
+async function confirmWorker(selection: string, duplicate: AbortSignal) {
+  const { bold, paragraph, success } = terminal(process.stdout);
+  const role = worker(selection);
+  console.log(
+    [
+      "",
+      success("The submission hook selected " + profileLabel(role) + "."),
+      paragraph(role.name + " · " + role.model + " · " + role.effort),
+      "",
+      "  " + bold("4  Check the worker in Codex"),
+      paragraph(
+        "Wait for Codex to finish. Open /subagents and inspect the child task for this turn. Compare the worker, model and effort above. Check that the worker finished and returned 42. A selection alone cannot confirm execution.",
+      ),
+    ].join("\n"),
+  );
+  return ask(
+    "If any detail is hidden, choose Could not confirm.",
+    "Worker result",
+    [
+      [["u"], "Could not confirm"],
+      [["m"], "Matched and returned 42"],
+      [["n"], "No worker ran"],
+      [["d"], "Different or incomplete"],
+    ],
+    0,
+    duplicate,
   );
 }

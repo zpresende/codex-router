@@ -1,0 +1,84 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    if: github.event_name != 'release'
+    name: Validate on ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - name: Install locked dependencies
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Type check, lint, check formatting and run offline tests
+        run: bun run check --timeout 30000
+      - name: Check routing coverage and benchmark fixtures
+        run: |
+          bun --no-env-file tests/evaluate.ts --offline
+          bun --no-env-file tests/benchmark.ts --offline coding
+          bun --no-env-file tests/sessions.ts --offline
+          bun --no-env-file tests/mixed.ts --offline
+      - name: Build and verify both macOS packages
+        run: |
+          bun run package:macos
+          bun --no-env-file tests/release.ts
+          ruby -c dist/homebrew/Formula/codex-router.rb
+      - name: Test the native installer in a temporary home
+        run: |
+          expected=$(bun --no-env-file -p 'require("./package.json").version')
+          home=$(mktemp -d)
+          trap 'rm -rf -- "$home"' EXIT
+          export HOME="$home" PATH=/usr/bin:/bin:/usr/sbin:/sbin
+          zsh -f dist/macos/install.sh --local
+          cli="$HOME/.local/bin/codex-router"
+          "$cli" --help
+          actual=$("$cli" --version)
+          test "$actual" = "$expected"
+
+  published:
+    if: github.event_name == 'release'
+    name: Check published downloads
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version-file: package.json
+          no-cache: true
+      - name: Download the four assets from this release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo "$GITHUB_REPOSITORY" --dir dist/macos \
+            --pattern install.sh --pattern SHA256SUMS \
+            --pattern codex-router-darwin-arm64.gz --pattern codex-router-darwin-x64.gz \
+            -- "$GITHUB_REF_NAME"
+      - name: Verify the tag, installer and archive checksums without running downloads
+        run: |
+          bun --no-env-file tests/release.ts --published
+          gzip -t dist/macos/codex-router-darwin-{arm64,x64}.gz

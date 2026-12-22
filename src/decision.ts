@@ -20,7 +20,7 @@ export const workers = models.flatMap((model) =>
     name: workerName(model, effort),
   })),
 );
-export function profileLabel({ model, effort }: (typeof workers)[number]) {
+export function profileLabel({ model, effort }: { model: Model; effort: Effort }) {
   const family = model === models[0] ? "Sol" : "Astra";
   return family + " " + effort.charAt(0).toUpperCase() + effort.slice(1);
 }
@@ -68,13 +68,13 @@ export function worker(name: string) {
   if (!found) throw new RouterError("Unknown worker profile.");
   return found;
 }
-const modelText: Record<Model, string> = {
+export const modelText: Readonly<Record<Model, string>> = {
   "gpt-6.2-sol":
     "Look up facts, transform text or apply an established method. Includes iterative runbooks, enumerating cases under fixed rules and reconciling results with supplied independent tools.",
   "gpt-6.3-astra":
     "Expert judgment even in a single sentence. Spot a broken invariant, construct a counterexample, distinguish causes, weigh trade-offs or design an independent correctness check. Includes deriving a reference model or solver and planning under uncertainty.",
 };
-const effortText: Record<Effort, string> = {
+export const effortText: Readonly<Record<Effort, string>> = {
   low: "One isolated lookup, simple transformation, judgment or edit with a direct check. No separate justification or validation task.",
   medium:
     "Linked steps even when routine. Includes grouping and summarizing material, validating transformed data, implementing and testing a change, writing unit tests, or supporting a recommendation with an example or justification.",

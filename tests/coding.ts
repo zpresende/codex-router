@@ -6,6 +6,8 @@ import { z } from "zod";
 export const codingTasks = ["pagination", "csv", "deployments"] as const;
 export type CodingTask = (typeof codingTasks)[number];
 
+export type FixtureTask = CodingTask | "labels";
+
 type Spec = {
   request: string;
   contract: string;
@@ -39,7 +41,24 @@ const old = update("web", 1, 9, "failed");
 const api = update("api", 3, 1, "running");
 
 // Only the contract, starting implementation and public example go into the fixture.
-export const codingSpecs: Record<CodingTask, Spec> = {
+export const codingSpecs: Record<FixtureTask, Spec> = {
+  labels: {
+    request:
+      'In the upload status label, change "Done" to "Uploaded". Keep the other labels and fallback unchanged.',
+    contract:
+      'input is a status string. Return "Uploading" for sending, "Uploaded" for done, "Try again" for failed, and "Pending" for every other string. Match exactly.',
+    original:
+      'return input === "done" ? "Done" : input === "sending" ? "Uploading" : input === "failed" ? "Try again" : "Pending";',
+    example: "done",
+    cases: [
+      ["done", "Uploaded"],
+      ["sending", "Uploading"],
+      ["failed", "Try again"],
+      ["Done", "Pending"],
+      ["", "Pending"],
+      ["constructor", "Pending"],
+    ],
+  },
   pagination: {
     request:
       "Fix the activity feed. Customers see missing items on tied timestamps and an extra empty page at the end. Preserve team isolation and the response shape.",
@@ -153,7 +172,7 @@ export const codingSpecs: Record<CodingTask, Spec> = {
   },
 };
 
-export function writeCodingProject(task: CodingTask, cwd: string) {
+export function writeCodingProject(task: FixtureTask, cwd: string) {
   const spec = codingSpecs[task];
   writeFileSync(
     join(cwd, "transform.js"),
@@ -170,7 +189,7 @@ export function writeCodingProject(task: CodingTask, cwd: string) {
   );
 }
 
-export function codingRequest(task: CodingTask) {
+export function codingRequest(task: FixtureTask) {
   return {
     text:
       codingSpecs[task].request +
@@ -209,7 +228,7 @@ export async function withGrader<T>(run: (path: string) => Promise<T>) {
 
 export function grade(
   path: string,
-  task: CodingTask,
+  task: FixtureTask,
   answer: unknown,
   cases = codingSpecs[task].cases,
 ) {

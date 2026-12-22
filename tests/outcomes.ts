@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { z } from "zod";
 import { version } from "../package.json";
 import { worker } from "../src/decision";
-import { codingRequest, grade, writeCodingProject, type CodingTask } from "./coding";
+import { codingRequest, grade, writeCodingProject, type FixtureTask } from "./coding";
 import { workerFile } from "../src/installation";
 
 export const probeRows = [
@@ -163,6 +163,8 @@ const started = z.object({
 type SendRpc = (method: string, params: object, id?: number) => void;
 export type TrialObserver = {
   routed: boolean;
+  onSubmission: (elapsedMs: number) => void;
+  onShell?: (thread: string, item: string) => void;
   onItem: (item: Record<string, unknown>, sender: string, elapsedMs: number) => void;
   pending: () => boolean;
   onComplete: (thread: string, turn: string, elapsedMs: number) => void;
@@ -214,7 +216,7 @@ async function* trialLines(
   }
 }
 
-function numericRequest(trial: Trial, includeFields: boolean) {
+export function numericRequest(trial: Trial, includeFields: boolean) {
   const spec = trials[trial];
   const fields = Object.keys(spec.expected);
   return {
@@ -242,7 +244,7 @@ export type Conversation = {
 // Keep protocol verification separate from subprocess and credential handling so
 // offline tests can replay synthetic events without starting a worker.
 export async function runTrial(
-  trial: Trial | { task: CodingTask; grader: string; text?: string; cases?: [unknown, unknown][] },
+  trial: Trial | { task: FixtureTask; grader: string; text?: string; cases?: [unknown, unknown][] },
   profile: string,
   cwd: string,
   lines: AsyncIterable<string>,
@@ -342,7 +344,37 @@ export async function runTrial(
       if (chat?.turns.has(turnId)) throw Error("Duplicate turn");
     } else if (m.method === "model/rerouted") throw Error();
     else if (observer && m.method === "hook/completed") {
-      z.object({ status: z.literal("completed") }).parse(m.params?.run);
+      const run = z
+        .object({ status: z.literal("completed"), eventName: z.string().optional() })
+        .parse(m.params?.run);
+      if (
+        ended === undefined &&
+        turnId &&
+        threadId &&
+        m.params?.threadId === threadId &&
+        m.params.turnId === turnId &&
+        run.eventName === "userPromptSubmit"
+      )
+        observer.onSubmission(Math.round(performance.now() - start));
+    } else if (
+      observer?.onShell &&
+      ended === undefined &&
+      turnId &&
+      m.method === "item/completed" &&
+      m.params?.threadId !== threadId
+    ) {
+      // Only count observed commands. Never keep command lines or their output.
+      const cmd = z
+        .object({
+          threadId: z.string().min(1),
+          item: z.object({
+            type: z.literal("commandExecution"),
+            id: z.string().min(1),
+            exitCode: z.literal(0),
+          }),
+        })
+        .safeParse(m.params);
+      if (cmd.success) observer.onShell(cmd.data.threadId, cmd.data.item.id);
     } else if (threadId && m.params?.threadId === threadId && turnId) {
       if (ended !== undefined) {
         if (m.method === "turn/completed") throw new CompletionError("conflict");
@@ -421,7 +453,7 @@ export async function runTrial(
 export type Project = { dir: string; home: string; cwd: string };
 
 export async function inProject<T>(
-  trial: Trial | CodingTask,
+  trial: Trial | FixtureTask,
   run: (project: Project) => Promise<T>,
 ) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "router-outcome-")));

@@ -4,7 +4,7 @@ import { z } from "zod";
 import { version } from "../package.json";
 import { hook } from "../src/cli";
 import { worker } from "../src/decision";
-import { hash, hooks, routerCommand } from "../src/installation";
+import { hash, hooks, routerCommand, type InstallMode } from "../src/installation";
 import { codingTasks, codingSpecs, withGrader, type CodingTask } from "./coding";
 import { checkCoding } from "./coding-keys";
 import { install } from "../src/project";
@@ -65,8 +65,15 @@ async function response(lines: Lines, expected: number) {
   }
 }
 
+type Experiment = { mode: InstallMode; instructions?: string };
 // Only approve the exact, freshly generated commands inside this disposable home.
-export async function configureBenchmark(project: Project, routed: boolean, automatic?: string) {
+export async function configureBenchmark(
+  project: Project,
+  routed: boolean,
+  automatic?: string,
+  experiment?: Experiment,
+) {
+  if (experiment && (!routed || automatic)) throw Error();
   const { dir, home, cwd } = project;
   const bin = join(dir, ".local/bin");
   mkdirSync(bin, { recursive: true });
@@ -93,7 +100,7 @@ export async function configureBenchmark(project: Project, routed: boolean, auto
   const config = join(home, "config.toml");
   const expected = new Map([[observer, diagnostic]]);
   if (routed) {
-    install(cwd);
+    install(cwd, experiment?.mode);
     if (automatic) {
       writeFileSync(join(cwd, ".codex/router.json"), JSON.stringify({ followUps: true }));
       writeFileSync(join(bin, "codex-router"), automatic, { mode: 0o700 });
@@ -103,7 +110,9 @@ export async function configureBenchmark(project: Project, routed: boolean, auto
         async () => ({ ...selected, confidence: {}, inputTokens: null, latencyMs: 0 }),
       );
       if (!route.hookSpecificOutput) throw Error();
-      // Replay the real hook instructions. The executable has no credentials or network path.
+      if (experiment?.instructions)
+        route.hookSpecificOutput.additionalContext = experiment.instructions;
+      // Replay the fixed instructions. The executable has no credentials or network path.
       writeFileSync(
         join(bin, "codex-router"),
         `#!/bin/sh
@@ -172,6 +181,7 @@ const checks = Object.keys(trials.tuning.expected).length;
 // Observed event boundaries, not exclusive model time. Older runs have no split.
 export const handoffSchema = z.strictObject({
   dispatchMs: count,
+  dispatch: z.strictObject({ submissionMs: count, afterHookMs: count }).optional(),
   workerWindowMs: count.nullable(),
   finalizeMs: count.nullable(),
   waits: count,
@@ -181,12 +191,14 @@ export function validHandoff(r: { arm: Arm; turnMs: number; handoff?: Handoff })
   if (!r.handoff) return true;
   const { dispatchMs, workerWindowMs, finalizeMs } = r.handoff;
   if (r.arm !== "routed" || dispatchMs > r.turnMs) return false;
+  const split = r.handoff.dispatch;
+  if (split && split.submissionMs + split.afterHookMs !== dispatchMs) return false;
   if (workerWindowMs === null || finalizeMs === null)
     return workerWindowMs === null && finalizeMs === null;
   return dispatchMs + workerWindowMs + finalizeMs === r.turnMs;
 }
 
-const resultSchema = z
+export const resultSchema = z
   .object({
     arm: z.enum(["direct", "routed"]),
     turnMs: z.int().positive(),
@@ -221,7 +233,7 @@ const rates = {
   "gpt-6.2-sol": { input: 50, cached: 2.5, output: 250 },
   "gpt-6.3-astra": { input: 200, cached: 10, output: 1000 },
 };
-function standardCredits(p: Participant) {
+export function standardCredits(p: Participant) {
   const rate = rates[worker(p.profile).model];
   return (
     ((p.inputTokens - p.cachedInputTokens) * rate.input +
@@ -236,6 +248,7 @@ type Run = z.infer<typeof resultSchema>;
 function handoffSummary(turns: Run[]) {
   const measured = turns.flatMap((t) => (t.handoff ? [t.handoff] : []));
   if (!measured.length) return {};
+  const splits = measured.flatMap((m) => (m.dispatch ? [m.dispatch] : []));
   const complete = measured.filter((m) => m.workerWindowMs !== null);
   const mean = (key: "workerWindowMs" | "finalizeMs") =>
     complete.length ? complete.reduce((n, m) => n + m[key]!, 0) / complete.length : null;
@@ -245,32 +258,39 @@ function handoffSummary(turns: Run[]) {
       complete: complete.length,
       waits: measured.reduce((n, m) => n + m.waits, 0),
       meanDispatchMs: measured.reduce((n, m) => n + m.dispatchMs, 0) / measured.length,
+      ...(splits.length && {
+        dispatch: {
+          measured: splits.length,
+          meanSubmissionMs: splits.reduce((n, m) => n + m.submissionMs, 0) / splits.length,
+          meanAfterHookMs: splits.reduce((n, m) => n + m.afterHookMs, 0) / splits.length,
+        },
+      }),
       meanWorkerWindowMs: mean("workerWindowMs"),
       meanFinalizeMs: mean("finalizeMs"),
     },
   };
 }
 
+export function armSummary(runs: Run[], arm: Arm) {
+  const turns = runs.filter((t) => t.arm === arm);
+  const all = turns.flatMap((t) => t.participants);
+  const credits = (participants: Participant[]) =>
+    participants.reduce((n, p) => n + standardCredits(p), 0);
+  return {
+    passed: turns.filter((r) => r.correct === r.checks).length,
+    turns: turns.length,
+    retries: turns.reduce((n, t) => n + t.retries, 0),
+    meanTurnMs: turns.reduce((n, t) => n + t.turnMs, 0) / turns.length,
+    ...handoffSummary(turns),
+    meanStandardCredits: credits(all) / turns.length,
+    coordinatorCredits: arm === "routed" ? credits(turns.map((t) => t.participants[0]!)) : 0,
+    retryCredits: credits(turns.flatMap((t) => t.participants.slice(2))),
+    ...sum(all),
+  };
+}
 export function compare(runs: Run[]) {
-  function summary(arm: Arm) {
-    const turns = runs.filter((t) => t.arm === arm);
-    const all = turns.flatMap((t) => t.participants);
-    const credits = (participants: Participant[]) =>
-      participants.reduce((n, p) => n + standardCredits(p), 0);
-    return {
-      passed: turns.filter((r) => r.correct === r.checks).length,
-      turns: turns.length,
-      retries: turns.reduce((n, t) => n + t.retries, 0),
-      meanTurnMs: turns.reduce((n, t) => n + t.turnMs, 0) / turns.length,
-      ...handoffSummary(turns),
-      meanStandardCredits: credits(all) / turns.length,
-      coordinatorCredits: arm === "routed" ? credits(turns.map((t) => t.participants[0]!)) : 0,
-      retryCredits: credits(turns.flatMap((t) => t.participants.slice(2))),
-      ...sum(all),
-    };
-  }
-  const direct = summary("direct"),
-    routed = summary("routed");
+  const direct = armSummary(runs, "direct"),
+    routed = armSummary(runs, "routed");
   return {
     direct,
     routed,
@@ -322,6 +342,7 @@ export function evidence(
   const routed = arm === "routed";
   const threads = new Map<string, typeof baseline>();
   const completed = new Set<string>();
+  const commands = new Set<string>();
   let root = "",
     turn = "",
     retries = 0;
@@ -329,6 +350,9 @@ export function evidence(
     waits = 0;
   let completedAt: number | undefined;
   let handoff: Handoff | undefined;
+  // The engine can start a worker without reporting a separate spawn tool call.
+  // Keep the entire hook-to-worker interval together, including coordinator work.
+  let submissionMs: number | null | undefined;
   // Duplicate wait and lifecycle reports must not move the completion boundary.
   function markComplete(child: string, elapsedMs: number) {
     if (!completed.has(child)) {
@@ -339,6 +363,13 @@ export function evidence(
   const observer: TrialObserver = {
     routed,
     pending: () => completed.size !== threads.size,
+    onShell(thread, item) {
+      if (!root && threads.has(thread)) commands.add(hash(JSON.stringify([thread, item])));
+    },
+    onSubmission(elapsedMs) {
+      // Only a unique submission before the first worker provides a boundary.
+      submissionMs = submissionMs === undefined && !threads.size ? elapsedMs : null;
+    },
     onComplete(thread, turnId, elapsedMs) {
       if (threads.size !== Number(routed) + retries) throw new CompletionError("missing start");
       if (threads.has(thread)) throw new CompletionError("conflict");
@@ -350,6 +381,10 @@ export function evidence(
         const end = completed.size === threads.size ? completedAt : undefined;
         handoff = {
           dispatchMs,
+          ...(submissionMs != null &&
+            submissionMs <= dispatchMs && {
+              dispatch: { submissionMs, afterHookMs: dispatchMs - submissionMs },
+            }),
           workerWindowMs: end === undefined ? null : end - dispatchMs,
           finalizeMs: end === undefined ? null : elapsedMs - end,
           waits,
@@ -471,13 +506,17 @@ export function evidence(
     for (const child of threads.keys()) previous?.children.add(child);
     return { participants, retries, ...(handoff && { handoff }) };
   }
-  return { observer, collect };
+  return { observer, collect, workerCommands: () => commands.size || null };
 }
 
-async function measure(arm: Arm, coding?: { task: CodingTask; grader: string }) {
+export async function measure(
+  arm: Arm,
+  coding?: { task: CodingTask; grader: string },
+  experiment?: Experiment,
+) {
   return inProject(coding?.task ?? "tuning", async (project) => {
     const routed = arm === "routed";
-    await configureBenchmark(project, routed);
+    await configureBenchmark(project, routed, undefined, experiment);
     return withServer(project, routed ? "routed" : "observed", async (lines, send) => {
       const { observer, collect } = evidence(arm);
       const result = await runTrial(

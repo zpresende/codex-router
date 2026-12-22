@@ -121,22 +121,23 @@ const cancelled = "Setup cancelled. No keys were changed.";
 function routingGuide() {
   const cost = estimatedStandardUsd(1_000 * 1_000).toFixed(2);
   return [
-    "Codex uses your ChatGPT plan for the chat and workers.",
-    "OpenAI bills the Decisions API separately for worker selection.",
-    "Each routed prompt makes one request. A retry adds one request.",
+    "Your ChatGPT plan covers the chat and workers.",
+    "OpenAI bills the Decisions API separately.",
+    "Each routed prompt uses one request. A retry adds one request.",
     `About $${cost} for 1,000 requests at 1,000 uncached input tokens each.`,
-    "Decisions receives your prompt, pasted text, relevant project notes and any follow-up hint. Keep secrets out of prompts and notes.",
+    "Decisions receives prompts, pasted text, project notes and any follow-up hint.",
     "The router excludes chat history, workspace files and image attachments.",
+    "Keep secrets out of prompts and notes.",
   ].join("\n");
 }
 const keyGuide = [
   "Open https://platform.openai.com/api-keys",
-  "Select the project with your API credits and choose Create new secret key.",
+  "Choose Create new secret key in the project with your API credits.",
   "Permissions → Restricted → Model capabilities → Decisions → Request",
   "Allow only POST /v1/decisions. Leave other permissions at None.",
-  "Monthly spend limit → Set hard limit if available. Consider $1/month to start.",
+  "Monthly spend limit → Set hard limit if available. Consider $1/month.",
   "Limits can take time to apply. Spending may exceed the limit.",
-  "Click Create secret key and copy it.",
+  "Select Create secret key and copy it.",
 ].join("\n");
 
 async function selectKey(
@@ -154,7 +155,7 @@ async function selectKey(
         local !== null
           ? "This project has its own API key."
           : project
-            ? "Would you like to use the default API key for this project?"
+            ? "A default key is available for this project."
             : "Keep the default API key saved in Keychain?",
         "Saved API key",
         local !== null
@@ -187,7 +188,7 @@ async function selectKey(
             ? "This will replace the default key for every project that uses it.\n"
             : "") +
             keyGuide +
-            "\nPaste your OpenAI API key and press Return. Your key stays masked.",
+            "\nPaste your OpenAI API key and press Return. Input is masked.",
           "API key",
         ),
         "The key is empty or invalid. No keys were changed.",
@@ -199,7 +200,7 @@ async function selectKey(
   if (project && entered !== null) {
     const scope = (
       await ask(
-        "Keychain keeps the key on your Mac. This choice leaves routing unchanged.\n" +
+        "Keychain stores the key on this Mac.\n" +
           (local !== null ? "Choosing this project will replace its current key.\n" : "") +
           (common !== null
             ? "Changing the default key affects every project that uses it."
@@ -305,9 +306,8 @@ export async function configure(
       (env
         ? "DECISIONS_API_KEY takes priority. Unset it to use or change keys in Keychain.\n"
         : "") +
-        "Choose Skip test to finish key setup offline.\n" +
-        "One sample request may use API credits. It omits notes and starts no workers.\n" +
-        "Check your available credits before sending the test.\n" +
+        "Skip to stay offline. Testing sends one sample request without project notes.\n" +
+        "It starts no workers but can spend API credits. Check your balance first.\n" +
         "https://platform.openai.com/settings/organization/billing/credit-grants",
       "Test your key (optional)",
       [
@@ -401,6 +401,15 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
       ),
     );
   }
+  if (initial?.available.length) {
+    write("\n  " + bold("1 of 2 · Set up your API key"));
+    write(paragraph("Routing is off. You'll choose whether to enable it next."));
+  } else if (initial?.current.installed) {
+    const mode = initial.current.mode === "personal" ? "Personal" : "Team";
+    write(paragraph(`${mode} routing is already installed. Setup will leave it in place.`));
+    if (initial.current.paused)
+      write(paragraph("Routing will stay paused. The optional key test can still send a request."));
+  }
   write("\n  " + bold("Costs and privacy"));
   write(paragraph(routingGuide()));
   write(muted(paragraph("Use ↑/↓ or type a shortcut. Return confirms. Ctrl+C cancels.")));
@@ -452,27 +461,23 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
     const choices: [string[], string][] = [[no, "Leave routing off"]];
     const descriptions: string[] = [];
     if (available.includes("personal")) {
-      choices.push([["p", "personal"], "Personal · This checkout only"]);
+      choices.push([["p", "personal"], "Enable Personal mode"]);
       descriptions.push(
-        "For a first try, choose Personal. It keeps routing files out of Git and leaves AGENTS.md unchanged.",
+        "Personal (recommended) keeps router files out of Git. No AGENTS.md edits.",
       );
     }
     if (available.includes("team")) {
-      choices.push([["t", "team"], "Team · Review changes for Git"]);
-      descriptions.push(
-        "Team adds instructions to AGENTS.md and creates files you can commit. Your key stays private.",
-      );
+      choices.push([["t", "team"], "Enable Team mode"]);
+      descriptions.push("Team edits AGENTS.md and creates files you can share in Git.");
     }
-
-    const answer = await ask(
-      (available.length > 1 ? "Either mode can use a project key or your default key.\n" : "") +
-        descriptions.join("\n") +
-        "\n" +
-        "Once approved in Codex, the hook sends your prompts and any project notes you configure to OpenAI Decisions.\n" +
-        "Would you like to enable routing in this project?",
-      "Project routing",
-      choices,
+    descriptions.push(
+      available.length > 1
+        ? "Your key stays private and works with either mode."
+        : "Your key stays private.",
+      "Once approved in Codex, the hook sends prompts and notes to Decisions.",
+      "Select a mode to install the hook. The default leaves routing off.",
     );
+    const answer = await ask(descriptions.join("\n"), "2 of 2 · Enable routing?", choices);
     if (answer !== "p" && answer !== "t")
       return { setup: result, root, available, routing: "off" as const };
     recheck();

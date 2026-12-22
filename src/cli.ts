@@ -10,6 +10,7 @@ import {
   type Decision,
 } from "./decision";
 import {
+  checkoutIdentity,
   checkWorker,
   routingConfig,
   install,
@@ -21,11 +22,13 @@ import {
   configuration,
   installationInfo,
   remove,
+  resumeHint,
+  setPaused,
   setHistory,
   setExecution,
   status,
 } from "./project";
-import { handoff, type InstallMode } from "./installation";
+import { handoff, pausedHandoff, type InstallMode } from "./installation";
 import { compareUsage, record, stats } from "./history";
 import { probeToken, reportProbe } from "./probe";
 import { openFollowUps } from "./followups";
@@ -55,9 +58,12 @@ async function classify(
   }: { times?: HookTimes; cwd?: string; previous?: Previous; manual?: boolean } = {},
 ): Promise<Decision & { historyWarning?: string }> {
   const start = performance.now();
+  const identity = checkoutIdentity(project);
   const key = await credential(project.root);
   if (times) times.credentialMs = Math.round(performance.now() - start);
   // Keychain may have waited for user interaction while the project changed.
+  if (checkoutIdentity(project) !== identity)
+    throw new RouterError("Checkout changed during credential lookup. Submit again.");
   const current = routingConfig(project, cwd);
   if (
     current.mode !== cfg.mode ||
@@ -107,15 +113,23 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
       event.agent_type?.startsWith("routed_")
     )
       return {};
-    const trimmed = event.prompt?.trim();
-    if (!trimmed || !event.prompt) throw new RouterError("Include a text description for routing.");
     const cwd = event.cwd ?? process.cwd();
     const project = projectPaths(cwd);
-    const token = probeToken(trimmed);
+    const token = event.prompt && probeToken(event.prompt);
     if (token) probe = { project, token };
-    const cfg = routingConfig(project, cwd);
+    const cfg = routingConfig(project, cwd, "hook");
     const ready = performance.now();
     if (times) times.projectMs = Math.round(ready - start);
+    if (cfg.paused) {
+      if (probe) throw new RouterError(resumeHint);
+      return {
+        hookSpecificOutput: {
+          hookEventName: "UserPromptSubmit",
+          additionalContext: pausedHandoff,
+        },
+      };
+    }
+    if (!event.prompt?.trim()) throw new RouterError("Include a text description for routing.");
     let warning = false;
     if (cfg.followUps && event.session_id) {
       try {
@@ -172,6 +186,13 @@ export async function main(args: string[]) {
     const { runDemo } = await import("./demo");
     return runDemo(a === "--json");
   }
+  if (action === "playground") {
+    if (args.length !== 1) throw new RouterError("Usage: codex-router playground");
+    if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY)
+      throw new RouterError("Run codex-router playground in an interactive terminal.");
+    const { runPlayground } = await import("./playground");
+    return runPlayground();
+  }
   if (action === "hook") {
     const data = await Bun.stdin.text();
     const times = a === "--timings" ? {} : undefined;
@@ -209,7 +230,7 @@ export async function main(args: string[]) {
       );
     }
   }
-  if (action === "doctor" || action === "verify" || action === "stats") {
+  if (action === "doctor" || action === "verify" || action === "stats" || action === "activity") {
     let target: string | undefined;
     let json = false;
     let days: number | undefined;
@@ -218,6 +239,8 @@ export async function main(args: string[]) {
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
       if (arg === "--json" && !json && !interactive) json = true;
+      else if (action === "activity" && arg === "--watch" && !json && !interactive)
+        interactive = true;
       else if (action === "stats" && arg === "--compare" && !compare && !interactive)
         compare = true;
       else if (action === "stats" && arg === "--interactive" && !interactive && !json && !compare)
@@ -234,8 +257,14 @@ export async function main(args: string[]) {
         throw new RouterError(
           action === "stats"
             ? "Usage: codex-router stats [--days 1-9999] [--compare [--json] | --json | --interactive] [path]"
-            : `Usage: codex-router ${action} [--json] [path]`,
+            : action === "activity"
+              ? "Usage: codex-router activity [--watch | --json] [path]"
+              : `Usage: codex-router ${action} [--json] [path]`,
         );
+    }
+    if (action === "activity") {
+      const { runActivity } = await import("./activity");
+      return runActivity(target ?? process.cwd(), json, interactive);
     }
     if (action === "stats") {
       if (compare) return compareUsage(projectPaths(target), days);
@@ -274,6 +303,11 @@ export async function main(args: string[]) {
       return interactiveInstall(path, mode ?? "team", chooseSettings);
     return install(path, mode, settingsAction);
   }
+  if (action === "pause" || action === "resume") {
+    if (args.length > 2 || a?.startsWith("-") || a === "")
+      throw new RouterError(`Usage: codex-router ${action} [path]`);
+    return setPaused(a ?? process.cwd(), action === "pause");
+  }
   if (action === "history" || action === "execution") {
     if ((a !== "on" && a !== "off") || args.length > 3 || b?.startsWith("-") || b === "")
       throw new RouterError(`Usage: codex-router ${action} on|off [path]`);
@@ -300,12 +334,13 @@ export async function main(args: string[]) {
       if (a && a !== "--defaults") throw new RouterError("Use preview or preview --defaults.");
       return buildRequest(
         await stdin(),
-        a ? configSchema.parse({}) : routingConfig(projectPaths(), process.cwd()),
+        a ? configSchema.parse({}) : routingConfig(projectPaths(), process.cwd(), "preview"),
       );
     }
     case "route": {
+      const prompt = await stdin();
       const project = projectPaths();
-      return classify(project, await stdin(), routingConfig(project, process.cwd()), {
+      return classify(project, prompt, routingConfig(project, process.cwd()), {
         manual: true,
       });
     }

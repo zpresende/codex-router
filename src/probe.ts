@@ -52,6 +52,10 @@ export async function startProbe(project: ProjectPaths) {
   const dir = directory(project, token);
   const path = dir + "/result";
   let result: string | undefined;
+  // Interrupt the waiting menu on the first valid digest, and the worker
+  // confirmation menu if a second digest makes the selection ambiguous.
+  const received = new AbortController();
+  const duplicate = new AbortController();
   const server = createServer((client) => {
     let data = "";
     client.setTimeout(500, () => client.destroy());
@@ -64,7 +68,14 @@ export async function startProbe(project: ProjectPaths) {
     });
     client.once("end", () => {
       const outcome = outcomes.find((value) => signal(token, value) === data);
-      if (outcome) result = result ? "duplicate" : outcome;
+      if (!outcome) return;
+      if (result) {
+        result = "duplicate";
+        duplicate.abort();
+      } else {
+        result = outcome;
+        received.abort();
+      }
     });
   });
   function close() {
@@ -88,5 +99,11 @@ export async function startProbe(project: ProjectPaths) {
     close();
     throw new RouterError("Could not start the local check. Check access to /tmp.");
   }
-  return { prompt: question + token + "]", result: () => result, close };
+  return {
+    prompt: question + token + "]",
+    result: () => result,
+    received: received.signal,
+    duplicate: duplicate.signal,
+    close,
+  };
 }

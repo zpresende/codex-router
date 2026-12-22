@@ -7,9 +7,13 @@
 | Question                                      | Report                                                                            | What the experiment covers                                                                  |
 | --------------------------------------------- | --------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- |
 | What happens when Decisions picks the worker? | [Automatic routing](session-benchmark.md)                                         | Two three-turn chats compared with direct Astra High, including follow-ups and coordination |
+| Does grouping worker checks help?             | [Mixed development workloads](mixed-benchmark.md)                                 | Six matched tasks with worker request counts, timing and estimated credits                  |
 | How does a fixed worker compare?              | [Fixed-route coding benchmark](coding-benchmark-strict.md)                        | Three coding tasks with a predetermined Sol Medium worker and no Decisions calls            |
 | How quickly does the worker start?            | [Coordinator handoff trial](coordinator-latency.md)                               | Four turns on the same task, comparing dispatch, waits and final reporting                  |
+| Does a shorter handoff help?                  | [Team and Personal comparison](handoff-comparison.md)                             | Matched fixed-route turns with current and compact coordinator instructions                 |
 | What works in Codex desktop?                  | [Desktop engine checks](desktop.md)                                               | Local hook discovery and two controlled worker turns in the bundled engine                  |
+| Can verification be automated?                | [Hook and worker verification](verification.md)                                   | Offline tests of hook state and worktree discovery, plus a review of worker evidence        |
+| Can I pick a worker for one prompt?           | [Per-prompt overrides](overrides.md)                                              | Fourteen blocked submissions across the CLI and the bundled desktop engine                  |
 | Did the selected workers actually run?        | [Delegation checks](delegation.md) and [five-turn chat](real-world-validation.md) | All ten profiles in controlled trials and a separate live development session               |
 | How well do the choices match the targets?    | [Routing calibration](final-calibration.md)                                       | Model and effort agreement on synthetic prompts                                             |
 | Which profiles solved the same task?          | [Worker outcomes](worker-outcomes.md)                                             | Direct trials with fixed answer keys                                                        |
@@ -23,6 +27,12 @@ From the repository root with [Bun and dependencies installed](reference.md#buil
 ```sh
 # Automatic routing across two development sessions
 bun --no-env-file tests/sessions.ts --replay < docs/session-benchmark.jsonl
+
+# Mixed tasks and worker efficiency
+bun --no-env-file tests/mixed.ts --replay < docs/mixed-benchmark.jsonl
+
+# Team and Personal coordinator handoffs
+bun --no-env-file tests/handoff.ts --replay < docs/handoff-comparison.jsonl
 
 # Fixed-route comparison with the strict JavaScript grader
 bun --no-env-file tests/benchmark.ts --replay coding < docs/coding-benchmark-strict.jsonl
@@ -42,29 +52,57 @@ bun run check
 bun --no-env-file tests/evaluate.ts --offline
 bun --no-env-file tests/benchmark.ts --offline coding
 bun --no-env-file tests/sessions.ts --offline
+bun --no-env-file tests/mixed.ts --offline
 ```
 
-`bun run check` runs TypeScript, Oxlint, Oxfmt in check mode and offline tests. The other commands check routing coverage, the 24 fixed-route cases and the cumulative session checks, respectively. Use `bun run fmt` to apply formatting changes.
+`bun run check` runs TypeScript, Oxlint, Oxfmt in check mode and offline tests. The other commands check routing coverage, the 24 fixed-route cases, cumulative session checks and the mixed workload fixtures. Use `bun run fmt` to apply formatting changes.
+
+### GitHub Actions
+
+[CI](https://github.com/zpresende/codex-router/actions/workflows/ci.yml) runs on pull requests, pushes to `main`, tags starting with `v` and manual runs. The README badge tracks pushes to `main`. Both standard macOS runners (Apple Silicon and Intel) install from `bun.lock`, run the offline checks above, build both [macOS packages](reference.md#prepare-macos-release-assets) and test the native installer in a temporary home. The test timeout is 30 seconds per test unless the test sets its own limit.
+
+Tag builds require `v<version>` to match `package.json` and the latest dated changelog entry. After publication, a separate job downloads the four assets from that release. It verifies the checksums, tests both gzip archives and compares the installer with the tagged source and archive digests. It never runs the downloaded installer or executables. This checks consistency, not publisher identity.
+
+The workflow has read-only repository access. It never publishes packages, updates the tap, uploads build artifacts, calls Decisions or runs subscription workers. No API key or Codex login is needed.
 
 ## Live run sizes
 
 Each row describes one separate run. Get explicit authorization before spending subscription turns or API credits. For Decisions, confirm [available credits](https://platform.openai.com/settings/organization/billing/credit-grants) for the key's organization first. Use disposable projects and synthetic inputs.
 
-| Experiment                                         | ChatGPT turns | Decisions requests |
-| -------------------------------------------------- | ------------: | -----------------: |
-| [Automatic sessions](#live-session-comparison)     |            12 |                  6 |
-| [Routing pilot](#live-evaluation)                  |             0 |                  4 |
-| [Follow-up continuity](#live-evaluation)           |             0 |                  8 |
-| [Core classification](#live-evaluation)            |             0 |                 24 |
-| [Full classification](#live-evaluation)            |             0 |          Up to 110 |
-| [Worker tuning](#measuring-worker-outcomes)        |             2 |                  0 |
-| [Worker convergence](#measuring-worker-outcomes)   |             4 |                  0 |
-| [Worker diagnosis](#measuring-worker-outcomes)     |             6 |                  0 |
-| [Worker schedules](#measuring-worker-outcomes)     |             6 |                  0 |
-| [Fixed-route pilot](#comparing-subscription-usage) |             4 |                  0 |
-| [Fixed-route coding](#coding-benchmark)            |            12 |                  0 |
+| Experiment                                                | ChatGPT turns | Decisions requests |
+| --------------------------------------------------------- | ------------: | -----------------: |
+| [Automatic sessions](#live-session-comparison)            |            12 |                  6 |
+| [Mixed workloads](#mixed-workloads-and-worker-efficiency) |            18 |                  6 |
+| [Routing pilot](#live-evaluation)                         |             0 |                  4 |
+| [Follow-up continuity](#live-evaluation)                  |             0 |                  8 |
+| [Core classification](#live-evaluation)                   |             0 |                 24 |
+| [Full classification](#live-evaluation)                   |             0 |          Up to 110 |
+| [Worker tuning](#measuring-worker-outcomes)               |             2 |                  0 |
+| [Worker convergence](#measuring-worker-outcomes)          |             4 |                  0 |
+| [Worker diagnosis](#measuring-worker-outcomes)            |             6 |                  0 |
+| [Worker schedules](#measuring-worker-outcomes)            |             6 |                  0 |
+| [Fixed-route pilot](#comparing-subscription-usage)        |             4 |                  0 |
+| [Handoff comparison](#comparing-coordinator-handoffs)     |             8 |                  0 |
+| [Fixed-route coding](#coding-benchmark)                   |            12 |                  0 |
 
 A routed turn includes coordination and worker activity. The comparison suites allow at most one stronger worker per routed turn for unresolved complexity. An incomplete turn can still consume capacity.
+
+## Mixed workloads and worker efficiency
+
+The [mixed suite](../tests/mixed.ts) compares direct Astra High with two Sol Low coordinator runs per task. One uses the installed Team instructions. The other adds guidance in the disposable project asking the worker to combine independent shell reads and checks when practical. The coordinator can also see this guidance. Neither variant changes the product.
+
+Run `bun --no-env-file tests/mixed.ts --offline` first. The [fixtures](../tests/mixed-cases.ts) cover UI labels, pluralization, CSV quoting, cursor pagination, archived rows and performance analysis. Two follow-ups repeat earlier checks. Each approach faces 51 checks across six turns in four read-only projects.
+
+Obtain explicit approval for **18 ChatGPT subscription turns and six billable Decisions requests** and confirm available credits before running the live command. A routed turn allows one Astra Max retry for unresolved complexity. Stop on missing execution evidence and get a new budget before restarting a partial run.
+
+```sh
+bun --no-env-file tests/mixed.ts --workers --credits-checked > mixed-results.jsonl
+bun --no-env-file tests/mixed.ts --replay < mixed-results.jsonl
+```
+
+The first routed variant for each task calls Decisions. The second runs a fresh worker with the same profile through the submission hook. The order alternates so each variant uses three live selections and three replays. Each follow-up must have the expected previous profile. Direct runs come first on three turns and last on three.
+
+Compare correctness first. Report complete turn time and the separate estimate that adds the matched Decisions latency to each replay. Worker model requests, tokens and estimated Standard credits include retries. The worker window can overlap coordinator activity. Successful command counts cover only events visible to the runner. Missing worker events stay unknown. Neither model request counts nor elapsed time establish how the worker grouped commands.
 
 ## Automatic routing across development sessions
 
@@ -151,7 +189,22 @@ The fixed-route and automatic benchmarks record a `handoff` object on new routed
 
 The three intervals sum to `turnMs`. If completion evidence first arrives after the coordinator finishes, `workerWindowMs` and `finalizeMs` are both `null`. The summary reports `measured` turns with dispatch timing and `complete` turns with all three intervals. Only complete turns contribute to the last two means. Historical rows and direct turns have no handoff measurements.
 
-Automatic sessions reject a Decisions latency longer than `dispatchMs`, including when completion evidence arrives late. For historical rows without dispatch timing, replay checks latency against the full turn instead.
+When the app server reports one completed submission hook in the current parent turn before the first verified worker starts, `handoff.dispatch` breaks `dispatchMs` into two intervals.
+
+| Field          | What the runner observed                                                                                      |
+| -------------- | ------------------------------------------------------------------------------------------------------------- |
+| `submissionMs` | Turn submission through completion of the parent’s submission hook. Includes Decisions in automatic sessions. |
+| `afterHookMs`  | From that hook completion to the first verified worker start. Includes coordinator work and worker startup.   |
+
+The two intervals must sum to `dispatchMs`. Missing, duplicate or late hook evidence leaves the split unavailable. The summary’s `handoff.dispatch.measured` counts usable splits and its means use only those turns. Automatic sessions require Decisions latency to fit within the narrowest available interval, in order of preference `submissionMs`, `dispatchMs`, then `turnMs`.
+
+### Comparing coordinator handoffs
+
+Check the fixture and run order with `bun --no-env-file tests/handoff.ts --offline`. The [comparison runner](../tests/handoff.ts) isolates changes to coordinator instructions. It compares the current per-turn handoff with a shorter test-only version. Both use a fixed Sol Low coordinator, Sol Medium worker, one optional Astra High retry for unresolved complexity and the same eight pagination checks.
+
+Only after explicit approval, run `bun --no-env-file tests/handoff.ts --workers` for eight ChatGPT subscription turns. Each uses a fresh disposable read-only project. The pairs alternate between Team and Personal, with the opposite order for the second pair in each mode. The hook replays a fixed response. No Decisions key or API credits are used. Missing execution evidence stops the run.
+
+Save the JSON lines to replay with `bun --no-env-file tests/handoff.ts --replay < results.jsonl`. Replay checks the schedule, profiles, check counts and timing totals and recomputes separate summaries by mode and variant. Compare correctness and full-turn time before attributing any benefit to faster dispatch. Standard credit estimates use the [frozen rates](subscription-pilot.md#how-to-reproduce-the-estimate).
 
 ### Verifying worker completion
 

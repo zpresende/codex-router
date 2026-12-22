@@ -15,6 +15,7 @@ import {
   installationInfo,
   hookAdvice,
   installationOptions,
+  isPaused,
   observesExecution,
   projectPaths,
   verifyShortcut,
@@ -39,6 +40,7 @@ type Options = {
 export async function doctor(target: string, options: Options = {}) {
   const checks: Check[] = [];
   let mode: InstallMode | null = null;
+  let paused: boolean | null = null;
   let source: Source | null = null;
   const report = (id: string, status: Check["status"], message: string, fix?: string) =>
     checks.push({ id, status, message, fix });
@@ -169,6 +171,22 @@ export async function doctor(target: string, options: Options = {}) {
     }
     if (info) {
       mode = info.mode;
+      try {
+        paused = isPaused(project);
+        if (paused)
+          report(
+            "routing",
+            "warn",
+            "Routing is paused in this checkout.",
+            "Run codex-router resume to restore routing.",
+          );
+      } catch (error) {
+        report(
+          "routing",
+          "fail",
+          error instanceof RouterError ? error.message : "Cannot check routing pause state.",
+        );
+      }
       const cfg = inspect(
         "settings",
         () => configuration(project, info.mode),
@@ -252,6 +270,8 @@ export async function doctor(target: string, options: Options = {}) {
 
   if (!project || failed()) {
     report("credentials", "skip", "Fix the local errors before checking credentials.");
+  } else if (paused) {
+    report("credentials", "skip", "Credential lookup skipped while routing is paused.");
   } else {
     try {
       source = await (options.lookup ?? credentialSource)(project.root);
@@ -274,6 +294,7 @@ export async function doctor(target: string, options: Options = {}) {
     ok: !failed(),
     root: project?.root ?? null,
     mode,
+    paused,
     credentialSource: source,
     checks,
     manual: [
