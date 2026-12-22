@@ -1,4 +1,6 @@
 import type { main } from "./cli";
+import type { InstallMode } from "./installation";
+import type { SettingsAction } from "./project";
 import type { Key } from "node:readline";
 import { version } from "../package.json";
 import { estimatedStandardUsd, profileLabel, RouterError, worker } from "./decision";
@@ -139,6 +141,28 @@ export async function ask(message: string, title: string, choices?: Choices) {
   }
 }
 
+export async function chooseSettings(
+  mode: InstallMode,
+  { history, followUps, hasNotes }: { history: boolean; followUps: boolean; hasNotes: boolean },
+): Promise<SettingsAction | undefined> {
+  const answer = await ask(
+    `${mode === "personal" ? "Personal" : "Team"} · History ${history ? "on" : "off"} · Follow-ups ${followUps ? "on" : "off"}\n` +
+      (hasNotes
+        ? "Reusing these settings will send applicable project notes to OpenAI Decisions when you route a prompt.\n"
+        : "") +
+      "Starting fresh saves a backup in this checkout's Git metadata.",
+    "Previous settings found",
+    [
+      [["r", "reuse"], "Reuse existing settings"],
+      [["d", "defaults"], "Start with default settings"],
+      [["c", "cancel"], "Cancel"],
+    ],
+  );
+  if (answer === "r") return "reuse";
+  if (answer === "d") return "reset";
+  process.stderr.write("  Routing remains disabled. No project files changed.\n");
+}
+
 export function help() {
   const { header, accent, bold, muted, paragraph, width } = terminal(process.stdout);
   const row = (command: string, description: string) =>
@@ -153,15 +177,20 @@ export function help() {
     row("setup [path]", "Choose an API key and optionally enable routing"),
     row("setup --shared", "Set the default API key for your projects"),
     row("doctor [--json] [path]", "Diagnose local routing without API requests"),
+    row("update [--check] [--json]", "Install the latest macOS release or just check"),
+    row("update --use-binary", "Switch a source link to the standalone release"),
     row("--version", "Print the installed version"),
     "",
     "  " + bold("Manage a project"),
     row("init --personal [path]", "Keep routing files local to this checkout"),
     row("init [--team] [path]", "Install routing for review and sharing in Git"),
     row("init --dry-run [path]", "Preview files for either mode without writing"),
+    row("init --reuse-settings", "Reinstall with existing settings for the selected mode"),
+    row("init --reset-settings", "Back up existing settings and start with defaults"),
     row("status [path]", "Check the installation and worker profiles"),
     row("remove [path]", "Remove routing from a project"),
     row("history on|off [path]", "Start or stop local history"),
+    row("execution on|off [path]", "Add or remove the worker activity hook"),
     row("stats [--days N] [--json] [path]", "Review selections and Decisions usage"),
     "",
     "  " + bold("Test routing"),
@@ -184,6 +213,44 @@ export function formatResult(result: Result, forceJson = false) {
   const json = () => JSON.stringify(result, null, 2);
   if (forceJson || !process.stdout.isTTY) return json();
   const { header, muted, success, next, error, bold, paragraph } = terminal(process.stdout);
+  if ("updateAvailable" in result) {
+    const { current, latest, updated, updateAvailable, linked } = result;
+    const lines = [header("Update")];
+    if (updated) {
+      lines.push(
+        success(
+          result.previous === current
+            ? `Installed Codex Router ${current}.`
+            : `Updated Codex Router from ${result.previous} to ${current}.`,
+        ),
+      );
+      if (result.switchedToBinary)
+        lines.push(
+          paragraph(
+            "The standalone release replaced the shortcut. Your source checkout is unchanged.",
+          ),
+        );
+      lines.push(next("Run codex-router doctor in an enabled project to check your setup."));
+    } else if (updateAvailable) {
+      lines.push(
+        paragraph(`Version ${latest} is available. You have ${current}.`),
+        next(
+          linked
+            ? "Rebuild your checkout or switch to the standalone release with codex-router update --use-binary."
+            : "Run codex-router update to install it.",
+        ),
+      );
+    } else if (latest === current) {
+      lines.push(success(`Codex Router ${current} is up to date.`));
+    } else {
+      lines.push(
+        paragraph(
+          `Installed version ${current} is newer than release ${latest}. Kept the installed version.`,
+        ),
+      );
+    }
+    return lines.join("\n") + "\n";
+  }
   if ("checks" in result) {
     const lines = [header(`Doctor · v${result.version}`)];
     if (result.root) lines.push(paragraph(JSON.stringify(result.root)), "");
@@ -229,6 +296,24 @@ export function formatResult(result: Result, forceJson = false) {
       "",
     ].join("\n");
   }
+  if ("changed" in result && "execution" in result) {
+    return [
+      header("Worker activity"),
+      success(`Execution hook is ${result.execution ? "installed" : "off"}.`),
+      ...(result.mode === "team" && result.changed
+        ? [paragraph("Review the hook and manifest changes before sharing them in Git.")]
+        : []),
+      ...(result.changed
+        ? [next("Review the project hooks in /hooks and start a fresh chat.")]
+        : []),
+      next(
+        result.execution
+          ? "Run codex-router stats after a routed prompt."
+          : "Previous observations remain available in codex-router stats.",
+      ),
+      "",
+    ].join("\n");
+  }
   if ("changed" in result) {
     return [
       header("Routing history"),
@@ -265,6 +350,44 @@ export function formatResult(result: Result, forceJson = false) {
     ];
     if (history === "off")
       lines.push(next("Run codex-router history on to record future selections."));
+    if (result.execution || result.workerTurns) {
+      lines.push(
+        "",
+        "  " + bold("Worker activity · completed model requests"),
+        field(
+          "Execution hook",
+          result.execution ? (history === "on" ? "Configured" : "Paused") : "Off",
+        ),
+        field("Worker turns", result.workerTurns),
+      );
+      if (result.workerTurns) {
+        lines.push(
+          "",
+          "  " + bold("Recent worker turns · UTC"),
+          "  Time                 Worker role       Observed model",
+        );
+        for (const turn of result.recentWorkerTurns) {
+          const role = worker(turn.role);
+          const difference = turn.modelMatchesRole === false ? "  ·  model mismatch" : "";
+          lines.push(
+            "  " + turn.created_at + "  " + profileLabel(role).padEnd(18) + turn.model + difference,
+          );
+        }
+        lines.push(
+          muted(
+            paragraph(
+              "Effort comes from the role. The hook cannot verify effort, match a turn to a selection or confirm task success.",
+            ),
+          ),
+        );
+      } else
+        lines.push(
+          paragraph("No worker requests observed in this period. Check hook approval in /hooks."),
+        );
+      if (t.requests) lines.push("", "  " + bold("Routing selections"));
+    } else if (history === "on") {
+      lines.push(next("Run codex-router execution on to record worker activity."));
+    }
     if (!t.requests) {
       lines.push(
         "",
@@ -335,6 +458,77 @@ export function formatResult(result: Result, forceJson = false) {
         ]
       : []),
   ];
+  const settingsResult = (result: Extract<Result, { coordinator: string }>) => [
+    ...(result.settingsAction === "reuse" ? [success("Reused existing settings.")] : []),
+    ...(result.backupPath ? [field("Backup", JSON.stringify(result.backupPath))] : []),
+  ];
+  const nextSteps = () => [
+    "",
+    "  " + bold("Next steps"),
+    paragraph(
+      "1. In Codex, review the project hook in /hooks or Settings → Hooks. Approve it if you trust it.",
+    ),
+    paragraph("2. Start a new chat with Sol Low as the coordinator."),
+    paragraph("3. Try “Which command runs the tests?” This may use API credits."),
+    paragraph("4. Check the subagent panel to see which worker ran."),
+    "",
+    next("Run codex-router doctor in the project for an offline check."),
+  ];
+  if ("setup" in result) {
+    const { source, verified } = result.setup;
+    const key =
+      source === "DECISIONS_API_KEY"
+        ? source
+        : (source === "project" ? "This project" : "Default") + " · macOS Keychain";
+    const installed = result.routing === "installed" || result.routing === "existing";
+    const lines = [
+      header(installed ? "Setup complete" : "API key setup complete"),
+      field("API key", key),
+      field("Key test", verified ? "Verified" : "Skipped"),
+    ];
+    const keyReminder =
+      source === "DECISIONS_API_KEY"
+        ? [muted(paragraph("Make sure Codex can read DECISIONS_API_KEY in its environment."))]
+        : [];
+    if (result.routing === "unchanged" || result.routing === "source") {
+      lines.push(
+        field(
+          "Routing",
+          result.routing === "source" ? "Off in the router source checkout" : "No project changes",
+        ),
+        ...keyReminder,
+        "",
+        next("To enable routing, run codex-router setup in a Git project."),
+      );
+    } else if (result.routing === "off" || result.routing === "cancelled") {
+      lines.push(
+        field("Routing", "Off"),
+        ...keyReminder,
+        "",
+        paragraph("To enable routing later, run one of these commands at the project root."),
+        next("codex-router init --personal   Only for this checkout"),
+        next("codex-router init --team       Review changes in Git"),
+      );
+    } else {
+      const { project } = result;
+      lines.push(
+        field("Routing", result.routing === "existing" ? "Already installed" : "Installed"),
+        ...mode(project.mode, project.ignoredTeamFiles),
+        field("Workers", project.workers),
+        field("Settings", JSON.stringify(project.settingsPath)),
+        field("History", state(project.history)),
+        field("Execution hook", state(project.execution)),
+        field("Follow-ups", state(project.followUps)),
+      );
+      if (result.routing === "installed")
+        lines.push(
+          field("Coordinator", result.project.coordinator),
+          ...settingsResult(result.project),
+        );
+      lines.push(...keyReminder, ...nextSteps());
+    }
+    return lines.join("\n") + "\n";
+  }
   if ("installed" in result) {
     const lines = [header("Status"), field("Project", JSON.stringify(result.root))];
     if (result.installed) {
@@ -344,6 +538,7 @@ export function formatResult(result: Result, forceJson = false) {
         field("Workers", result.workers),
         field("Route updates", state(result.showRoute)),
         field("History", state(result.history)),
+        field("Execution hook", state(result.execution)),
         field("Follow-ups", state(result.followUps)),
         field("Project note", state(result.contextConfigured)),
         field("Directory notes", result.directoryContexts),
@@ -369,14 +564,25 @@ export function formatResult(result: Result, forceJson = false) {
       field("Workers", result.workers),
       field("Settings", JSON.stringify(result.settingsPath)),
       field("Coordinator", result.coordinator),
-      "",
-      next(result.next),
+      ...settingsResult(result),
+      ...nextSteps(),
       "",
     ].join("\n");
   if ("canInstall" in result)
     return [
       header("Installation check"),
       ...mode(result.mode, result.ignoredTeamFiles),
+      ...(result.settingsAction === "choose"
+        ? [
+            next(
+              "Previous settings found. Choose whether to reuse them or start with defaults during installation.",
+            ),
+          ]
+        : result.settingsAction === "reuse"
+          ? [next("Existing settings will be reused.")]
+          : result.settingsAction === "reset"
+            ? [next("Existing settings will be backed up and reset to defaults.")]
+            : []),
       field("Files to change", result.files.length),
       ...result.files.map((file) => "    " + JSON.stringify(file)),
       success("No conflicts found in " + JSON.stringify(result.root)),
@@ -388,7 +594,10 @@ export function formatResult(result: Result, forceJson = false) {
       "\n" +
       success("Removed routing from this project.") +
       (result.retainedEditedSettings
-        ? "\n  Kept your changes to " + JSON.stringify(result.settingsPath) + "."
+        ? "\n  Kept settings at " +
+          JSON.stringify(result.settingsPath) +
+          ".\n" +
+          next(`Run codex-router init --${result.mode} to use them again.`)
         : "") +
       "\n"
     );

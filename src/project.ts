@@ -11,10 +11,13 @@ import {
   realpathSync,
   statSync,
   mkdirSync,
+  mkdtempSync,
+  rmdirSync,
   writeFileSync,
   unlinkSync,
   renameSync,
 } from "node:fs";
+import { tmpdir } from "node:os";
 import { join, dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import { configSchema, RouterError, worker, workers, type RoutingConfig } from "./decision";
@@ -24,6 +27,8 @@ import {
   guidance,
   hash,
   hookFile,
+  executionHookFile,
+  executionDigest,
   hooks,
   ignoreRules,
   type InstallMode,
@@ -59,6 +64,20 @@ export function projectPaths(path = process.cwd()) {
   return project;
 }
 export type ProjectPaths = ReturnType<typeof projectPaths>;
+
+// Paths alone survive a replacement checkout. A linked worktree also has a
+// .git file whose target may be replaced independently of the worktree.
+export function checkoutIdentity({ root, gitDir }: ProjectPaths) {
+  const paths = new Set([root, join(root, ".git"), gitDir]);
+  return JSON.stringify(
+    [...paths].map((path) => {
+      const stat = lstatSync(path, { bigint: true });
+      if (stat.isSymbolicLink())
+        throw new RouterError("Expected a checkout without symbolic links.");
+      return [path, String(stat.dev), String(stat.ino), String(stat.birthtimeNs)];
+    }),
+  );
+}
 export function findProjectRoot(path = process.cwd()) {
   return findProject(path)?.root;
 }
@@ -118,13 +137,20 @@ function read(root: string, name: string) {
   if (!Buffer.from(text).equals(bytes)) throw new RouterError(`Invalid UTF-8 in ${name}.`);
   return text;
 }
-// Never derive a filesystem path from arbitrary manifest data. Only the fixed
-// Personal settings name belongs in Git metadata. All other paths are checkout files.
-function metadataDirectory({ root, gitDir }: ProjectPaths) {
+// Backups are generated locally and never included in the installation manifest.
+const backupPrefix = "codex-router-settings-backup-";
+function visibleMetadata({ root, gitDir }: ProjectPaths) {
   const local = relative(root, gitDir);
-  if (local !== ".git" && !local.startsWith(".git/") && local !== ".." && !local.startsWith("../"))
+  return (
+    local !== ".git" && !local.startsWith(".git/") && local !== ".." && !local.startsWith("../")
+  );
+}
+
+export function metadataDirectory(project: ProjectPaths) {
+  const { root, gitDir } = project;
+  if (visibleMetadata(project))
     throw new RouterError(
-      "Git metadata is inside the working tree. Move it outside the checkout before storing settings.",
+      "Git metadata is inside the working tree. Move it outside the checkout before storing router data.",
     );
   if (lstatSync(join(root, ".git")).isSymbolicLink() || !lstatSync(gitDir).isDirectory())
     throw new RouterError("Expected a Git directory without symbolic links.");
@@ -132,7 +158,9 @@ function metadataDirectory({ root, gitDir }: ProjectPaths) {
 }
 
 function fileRoot(project: ProjectPaths, name: string) {
-  return name === personalSettings ? metadataDirectory(project) : project.root;
+  return name === personalSettings || name.startsWith(backupPrefix)
+    ? metadataDirectory(project)
+    : project.root;
 }
 function settingsPath(project: ProjectPaths, mode: InstallMode) {
   const name = settingsName(mode);
@@ -144,7 +172,11 @@ function checkoutFiles(names: string[]) {
 
 // Save permission bits for rollback, including files that are deleted and recreated.
 type Edit = [string, string | null, string | null, number?];
-function replace(project: ProjectPaths, [name, old, next, restoreMode]: Edit): Edit {
+function replace(
+  project: ProjectPaths,
+  [name, old, next, restoreMode]: Edit,
+  optOutStage?: string,
+): Edit {
   const root = fileRoot(project, name);
   const path = checked(root, name);
   if (read(root, name) !== old) throw new RouterError(`${name} changed. Stopping.`);
@@ -158,7 +190,7 @@ function replace(project: ProjectPaths, [name, old, next, restoreMode]: Edit): E
   // A crash before rename must never leave a stageable copy of project notes.
   const staging =
     name === settings && old !== null
-      ? join(metadataDirectory(project), "codex-router-team.json")
+      ? join(optOutStage ?? metadataDirectory(project), "codex-router-team.json")
       : path;
   const output = old === null ? path : staging + ".tmp-" + crypto.randomUUID();
   const permissions = restoreMode ?? mode;
@@ -182,11 +214,11 @@ function replace(project: ProjectPaths, [name, old, next, restoreMode]: Edit): E
   }
   return undo;
 }
-function apply(project: ProjectPaths, changes: Edit[], verify?: () => void) {
+function apply(project: ProjectPaths, changes: Edit[], verify?: () => void, optOutStage?: string) {
   const done: Edit[] = [];
   try {
     for (const edit of changes) {
-      if (edit[1] !== edit[2]) done.push(replace(project, edit));
+      if (edit[1] !== edit[2]) done.push(replace(project, edit, optOutStage));
     }
     for (const [name, , after] of changes) {
       if (read(fileRoot(project, name), name) !== after)
@@ -196,8 +228,9 @@ function apply(project: ProjectPaths, changes: Edit[], verify?: () => void) {
   } catch (error) {
     let incomplete = false;
     for (const edit of done.reverse()) {
+      if (incomplete && edit[0].startsWith(backupPrefix)) continue;
       try {
-        replace(project, edit);
+        replace(project, edit, optOutStage);
       } catch {
         incomplete = true;
       }
@@ -351,7 +384,9 @@ function checkWorkerIgnores(root: string) {
   }
 }
 
-function planInstall(target: string, mode: InstallMode) {
+export type SettingsAction = "reuse" | "reset";
+
+function planInstall(target: string, mode: InstallMode, action?: SettingsAction) {
   const project = projectPaths(target);
   const { root } = project;
   if (root !== realpathSync(resolve(target)))
@@ -366,15 +401,28 @@ function planInstall(target: string, mode: InstallMode) {
   checkCompatibility(root, prior, instructions);
   checkShortcut();
   const files = managedFiles(prior === null, mode);
-  for (const name of files.keys())
-    if (read(fileRoot(project, name), name) !== null)
-      throw new RouterError(`Existing ${name} would be overwritten. No files changed.`);
+  const key = settingsName(mode);
+  const saved = read(fileRoot(project, key), key);
+  const previous = saved === null ? undefined : parseSettings(saved, key);
+  if (!previous && action)
+    throw new RouterError(`No existing ${mode} settings. Run init without --${action}-settings.`);
+  const edits: Edit[] = [];
+  for (const [name, content] of files) {
+    if (name === key) {
+      edits.push([name, saved, action === "reset" ? content : (saved ?? content)]);
+    } else {
+      if (read(fileRoot(project, name), name) !== null)
+        throw new RouterError(`Existing ${name} would be overwritten. No files changed.`);
+      edits.push([name, null, content]);
+    }
+  }
+  // Only default content belongs in the manifest, even when reusing custom notes.
   const info = {
     version: 1,
     ...(personal ? { mode } : { createdAgentsFile: existing === null }),
+    ...(action === "reuse" && { reusedSettings: true }),
     files: Object.fromEntries([...files].map(([n, s]) => [n, hash(s)])),
   };
-  const edits: Edit[] = [...files].map(([name, content]) => [name, null, content]);
   if (personal) {
     const rules = read(root, personalIgnore);
     if (rules !== null)
@@ -391,24 +439,57 @@ function planInstall(target: string, mode: InstallMode) {
   edits.push([manifest, null, json(info)]);
   const names = checkoutFiles(edits.map(([name]) => name));
   const ignored = personal ? [] : ignoredFiles(root, names);
-  return { project, edits, createConfig: prior === null, names, ignored };
+  let backupPath: string | undefined;
+  if (saved !== null && action === "reset") {
+    const backup = `${backupPrefix}${mode}-${crypto.randomUUID()}.json`;
+    backupPath = join(metadataDirectory(project), backup);
+    edits.unshift([backup, null, saved, 0o600]);
+  }
+  return {
+    project,
+    mode,
+    edits,
+    createConfig: prior === null,
+    names,
+    ignored,
+    saved,
+    previous,
+    action,
+    backupPath,
+  };
 }
 
-export function preflight(target: string, mode: InstallMode = "team") {
-  const { project, names, ignored } = planInstall(target, mode);
-  const { root } = project;
-  if (mode === "personal") names.push(settingsPath(project, mode));
-  return { root, mode, canInstall: true, files: names, ignoredTeamFiles: ignored };
+export function preflight(target: string, mode: InstallMode = "team", action?: SettingsAction) {
+  const { project, edits, ignored, saved } = planInstall(target, mode, action);
+  const files = edits
+    .filter(([, before, after]) => before !== after)
+    .map(([name]) =>
+      fileRoot(project, name) === project.root ? name : join(project.gitDir, name),
+    );
+  return {
+    root: project.root,
+    mode,
+    canInstall: true,
+    files,
+    ignoredTeamFiles: ignored,
+    settingsAction: saved === null ? undefined : (action ?? ("choose" as const)),
+  };
 }
 
-export function install(target: string, mode: InstallMode = "team") {
-  const { project, edits, createConfig, names, ignored } = planInstall(target, mode);
+function commitInstall(plan: ReturnType<typeof planInstall>) {
+  const { project, mode, edits, createConfig, names, ignored, action, backupPath, saved } = plan;
+  if (saved !== null && !action)
+    throw new RouterError(
+      `Existing ${mode} settings found. Run init in a terminal, add --reuse-settings to keep them, or add --reset-settings to back them up and start fresh.`,
+    );
   const { root } = project;
   apply(project, edits, mode === "personal" ? () => checkIgnored(root, names) : undefined);
   return {
     root,
     mode,
     settingsPath: settingsPath(project, mode),
+    settingsAction: action,
+    backupPath,
     ignoredTeamFiles: ignored,
     workers: workers.length,
     coordinator: createConfig
@@ -416,6 +497,31 @@ export function install(target: string, mode: InstallMode = "team") {
       : "Existing config preserved. Select Sol Low in Codex.",
     next: "Review the project hook in /hooks or Settings > Hooks. Start a new chat.",
   };
+}
+
+export function install(target: string, mode: InstallMode = "team", action?: SettingsAction) {
+  return commitInstall(planInstall(target, mode, action));
+}
+
+export async function interactiveInstall(
+  target: string,
+  mode: InstallMode,
+  choose: typeof import("./terminal").chooseSettings,
+) {
+  const plan = planInstall(target, mode);
+  if (!plan.previous) return commitInstall(plan);
+  const identity = checkoutIdentity(plan.project);
+  const { history, followUps, context, directoryContexts } = plan.previous;
+  const action = await choose(mode, {
+    history,
+    followUps,
+    hasNotes: Boolean(context || Object.keys(directoryContexts).length),
+  });
+  if (!action) return;
+  const next = planInstall(target, mode, action);
+  if (checkoutIdentity(next.project) !== identity || next.saved !== plan.saved)
+    throw new RouterError("The checkout or settings changed. Run setup or init again.");
+  return commitInstall(next);
 }
 
 export function remove(target: string) {
@@ -429,11 +535,12 @@ export function remove(target: string) {
   let retainedEditedSettings = false;
   for (const [name, digest] of Object.entries(info.files)) {
     const content = read(fileRoot(project, name), name);
-    if (content !== null && hash(content) !== digest) {
-      if (name === settingsName(info.mode)) {
-        retainedEditedSettings = true;
-        continue;
-      }
+    const changed = content !== null && hash(content) !== digest;
+    if (content !== null && name === settingsName(info.mode) && (info.reusedSettings || changed)) {
+      retainedEditedSettings = true;
+      continue;
+    }
+    if (changed) {
       throw new RouterError(
         `${name} was edited. Restore or move it before removing. No files changed.`,
       );
@@ -488,6 +595,7 @@ export function setHistory(target: string, enabled: boolean) {
   const before = read(fileRoot(project, name), name);
   if (!before) throw new RouterError(`Missing ${name}.`);
   const cfg = parseSettings(before, name);
+  if (enabled) metadataDirectory(project);
   if (cfg.history === enabled) return { history: enabled, mode, changed: false };
   // The schema only permits boolean values at the top level. Preserve the
   // spelling, whitespace and ordering of every other setting, including notes.
@@ -508,11 +616,30 @@ export function setHistory(target: string, enabled: boolean) {
   }
   if (parseSettings(after, name).history !== enabled)
     throw new RouterError("Check the history field in the router settings.");
-  apply(project, [[name, before, after]], () => {
+  const verify = () => {
     const current = projectStatus(project);
     if (!current.installed || current.mode !== mode || current.history !== enabled)
       throw new RouterError("Installation changed while setting history.");
-  });
+  };
+  // A Team checkout can inherit history:true from Git even when its separate
+  // Git directory is stageable. Allow only opt-out via a private external stage.
+  if (!enabled && mode === "team" && visibleMetadata(project)) {
+    const base = realpathSync(tmpdir());
+    const local = relative(project.root, base);
+    if (
+      (local !== ".." && !local.startsWith("../")) ||
+      statSync(base).dev !== statSync(join(project.root, name)).dev
+    )
+      throw new RouterError(
+        "Cannot safely stage this change. Set history to false in .codex/router.json.",
+      );
+    const stage = mkdtempSync(join(base, "codex-router-opt-out-"));
+    try {
+      apply(project, [[name, before, after]], verify, stage);
+    } finally {
+      rmdirSync(stage);
+    }
+  } else apply(project, [[name, before, after]], verify);
   return { history: enabled, mode, changed: true };
 }
 
@@ -572,9 +699,58 @@ export function checkProjectConfig(root: string, info: Installation, instruction
   return checkCompatibility(root, prior, instructions);
 }
 
-export function checkHook(root: string) {
-  if (read(root, hooks) !== hookFile)
-    throw new RouterError("Missing or inconsistent UserPromptSubmit hook in .codex/hooks.json.");
+export function observesExecution(info: Installation) {
+  return info.files[hooks] === executionDigest;
+}
+
+export function checkHook(root: string, info: Installation) {
+  const expected = observesExecution(info) ? executionHookFile : hookFile;
+  if (read(root, hooks) !== expected)
+    throw new RouterError(
+      "Missing or inconsistent UserPromptSubmit or execution hook in .codex/hooks.json.",
+    );
+}
+
+export function setExecution(target: string, enabled: boolean) {
+  const project = projectPaths(target);
+  const initial = projectStatus(project);
+  if (!initial.installed)
+    throw new RouterError("Run codex-router setup before configuring execution tracking.");
+  if (enabled && !initial.history)
+    throw new RouterError("Run codex-router history on first, then codex-router execution on.");
+  if (enabled) metadataDirectory(project);
+  const changed = initial.execution !== enabled;
+  if (changed) {
+    const raw = read(project.root, manifest);
+    if (!raw) throw new RouterError("Missing installation manifest.");
+    const before = initial.execution ? executionHookFile : hookFile;
+    const after = enabled ? executionHookFile : hookFile;
+    // Replace just the known digest, preserving the original manifest formatting.
+    const updated = raw.replace(hash(before), hash(after));
+    if (
+      observesExecution(parseManifest(raw)) !== initial.execution ||
+      observesExecution(parseManifest(updated)) !== enabled
+    )
+      throw new RouterError("Cannot safely update the router manifest.");
+    apply(
+      project,
+      [
+        [hooks, before, after],
+        [manifest, raw, updated],
+      ],
+      () => {
+        const current = projectStatus(project);
+        if (
+          !current.installed ||
+          current.mode !== initial.mode ||
+          current.execution !== enabled ||
+          (enabled && !current.history)
+        )
+          throw new RouterError("Installation changed while configuring execution tracking.");
+      },
+    );
+  }
+  return { execution: enabled, changed, mode: initial.mode };
 }
 
 // Callers already resolved the Git root. An edited router.json can outlive removal.
@@ -583,7 +759,7 @@ function installedConfig(project: ProjectPaths, info: Installation) {
   const cfg = configuration(project, info.mode);
   checkProjectConfig(root, info, checkInstructions(root, info));
   for (const w of workers) checkWorker(root, w.name);
-  checkHook(root);
+  checkHook(root, info);
   checkShortcut();
   return { ...cfg, mode: info.mode };
 }
@@ -594,7 +770,7 @@ export function installationInfo(root: string) {
     if (
       hasMarker(read(root, agents) ?? "") ||
       workers.some((w) => read(root, roleFile(w.name)) !== null) ||
-      read(root, hooks) === hookFile
+      [hookFile, executionHookFile].includes(read(root, hooks) ?? "")
     )
       throw new RouterError(
         "Router files found without .codex/router-install.json. Restore the original manifest.",
@@ -632,6 +808,7 @@ function projectStatus(project: ProjectPaths) {
     filesPresent: true,
     workers: workers.length,
     history: cfg.history,
+    execution: observesExecution(info),
     showRoute: cfg.showRoute !== false,
     followUps: cfg.followUps,
     directoryContexts: Object.keys(cfg.directoryContexts).length,

@@ -12,6 +12,7 @@ import {
   readdirSync,
   readlinkSync,
   realpathSync,
+  renameSync,
   rmSync,
   existsSync,
   symlinkSync,
@@ -31,10 +32,13 @@ import {
 import { hook, main } from "../src/cli";
 import { configure, credential, credentialSource, setupTarget } from "../src/credentials";
 import { doctor } from "../src/doctor";
+import { update } from "../src/update";
+import { observe } from "../src/execution";
 import {
   checkWorker,
   configuration,
   install,
+  interactiveInstall,
   projectRoot,
   projectPaths,
   remove,
@@ -46,6 +50,18 @@ import { record, stats } from "../src/history";
 import { cases, coreCases } from "./cases";
 import { coverage, evaluate } from "./evaluate";
 import { diagnosisKey, schedulesKey } from "./outcome-keys";
+import subscriptionPilot from "../docs/subscription-pilot.json";
+import { checkCoding, references } from "./coding-keys";
+import {
+  codingSpecs,
+  codingTasks,
+  codingRequest,
+  writeCodingProject,
+  withGrader,
+  grade,
+} from "./coding";
+import { evidence, summarize, summarizeCoding } from "./benchmark";
+import { sample } from "./benchmark-hook";
 import { runTrial, score, trialOrder, trials, tuningData } from "./outcomes";
 
 const dirs: string[] = [];
@@ -232,6 +248,552 @@ describe("Decisions evaluation", () => {
     expect(count).toBe(1);
   });
 });
+describe("controlled subscription benchmark", () => {
+  const pilot = () => structuredClone(subscriptionPilot);
+  const event = {
+    hook_event_name: "PostModelRequest",
+    thread_id: "private-root",
+    turn_id: "private-turn",
+    request_id: "private-request",
+    attempt_number: 1,
+    model: models[0],
+    status: "completed",
+    token_usage: {
+      input_tokens: 100,
+      cached_input_tokens: 40,
+      output_tokens: 20,
+      reasoning_output_tokens: 5,
+    },
+    private: "private-response",
+  };
+  const root = sample(event);
+  const child = sample({
+    ...event,
+    agent_type: "routed_sol_medium",
+    agent_id: "private-child",
+    thread_id: "private-child",
+  });
+  const start = {
+    type: "subAgentActivity",
+    kind: "started",
+    agentThreadId: "private-child",
+    model: models[0],
+    reasoningEffort: "medium",
+  };
+  const finish = { ...start, kind: "completed" };
+  const retry = {
+    type: "commandExecution",
+    command: '"$HOME/.local/bin/codex-router" retry routed_sol_medium complexity',
+    exitCode: 0,
+    aggregatedOutput: JSON.stringify({
+      name: "routed_astra_high",
+      model: models[1],
+      effort: "high",
+    }),
+  };
+  function routed(items: object[] = [start, finish]) {
+    const { observer, collect } = evidence("routed");
+    for (const item of items) observer.onItem({ ...item }, event.thread_id);
+    observer.onComplete("private-root", "private-turn");
+    return collect;
+  }
+
+  const notification = (method: string, fields: object) => ({
+    method,
+    params: { threadId: event.thread_id, turnId: event.turn_id, ...fields },
+  });
+  const item = (data: object) => notification("item/completed", { item: data });
+  const wait = {
+    type: "collabAgentToolCall",
+    tool: "wait",
+    status: "completed",
+    senderThreadId: event.thread_id,
+    receiverThreadIds: [start.agentThreadId],
+    agentsStates: { [start.agentThreadId]: { status: "completed", message: "private-response" } },
+  };
+  const done = notification("turn/completed", { turn: { id: event.turn_id, status: "completed" } });
+  function turn(items: object[]) {
+    return [
+      { id: 1, result: {} },
+      { id: 2, result: { account: { type: "chatgpt" } } },
+      {
+        id: 3,
+        result: {
+          model: models[0],
+          reasoningEffort: "low",
+          modelProvider: "openai",
+          thread: { id: event.thread_id, ephemeral: true },
+          approvalPolicy: "never",
+          sandbox: { type: "readOnly", networkAccess: false },
+        },
+      },
+      { id: 4, result: { turn: { id: event.turn_id } } },
+      ...items.map(item),
+      notification("thread/tokenUsage/updated", { tokenUsage: { total: root } }),
+      item({
+        type: "agentMessage",
+        phase: "final_answer",
+        text: JSON.stringify(trials.tuning.expected),
+      }),
+      done,
+    ];
+  }
+  async function* events(messages: object[]) {
+    for (const msg of messages) yield JSON.stringify(msg);
+  }
+  async function replay(stream: AsyncIterable<string>, samples = [root, child], graceMs?: number) {
+    const { observer, collect } = evidence("routed");
+    const result = await runTrial(
+      "tuning",
+      "routed_sol_low",
+      "/synthetic",
+      stream,
+      () => {},
+      observer,
+      graceMs,
+    );
+    return { ...result, ...collect(samples, result) };
+  }
+
+  test("late completion verifies the original worker without changing the answer, time or usage", async () => {
+    let delay = 0;
+    async function* delayed() {
+      yield* events(turn([start]));
+      const begun = performance.now();
+      await Bun.sleep(50);
+      delay = performance.now() - begun;
+      yield* events([
+        item({ type: "agentMessage", phase: "final_answer", text: "private-response" }),
+        notification("thread/tokenUsage/updated", {
+          tokenUsage: { total: { ...root, inputTokens: 77 } },
+        }),
+        item(finish),
+      ]);
+      throw Error("Read past verified completion");
+    }
+    const before = performance.now();
+    const result = await replay(delayed());
+    expect(result.passed).toBe(true);
+    expect(result.inputTokens).toBe(100);
+    expect(result.participants).toHaveLength(2);
+    expect(performance.now() - before - result.turnMs).toBeGreaterThanOrEqual(delay - 1);
+    expect(JSON.stringify(result)).not.toContain("private");
+  });
+  test("untargeted waits leave completion pending until the worker lifecycle event", async () => {
+    // The live pagination run had two waits with no receiver IDs, one on
+    // either side of the completion event. Replay delays and loss separately.
+    const untargeted = { ...wait, receiverThreadIds: [], agentsStates: {} };
+    const completed = { ...finish, model: null, reasoningEffort: null };
+    const original = await replay(events(turn([start, untargeted, completed, untargeted])));
+    const pending = turn([start, untargeted, untargeted]);
+    const delayed = await replay(events([...pending, item(completed)]));
+    expect(original.passed).toBe(true);
+    expect(delayed.participants).toEqual(original.participants);
+    expect(delayed.passed).toBe(true);
+    await expect(replay(events(pending))).rejects.toThrow("closed");
+  });
+
+  test("a completed wait needs the registered worker's terminal status in this coordinator turn", async () => {
+    for (const ordered of [
+      turn([start, wait]),
+      turn([start, wait, finish]),
+      [...turn([start]), item(wait)],
+      [...turn([start]), item({ ...finish, model: null, reasoningEffort: null })],
+    ]) {
+      const result = await replay(events(ordered));
+      expect(result.passed).toBe(true);
+      expect(JSON.stringify(result)).not.toContain("private");
+    }
+    const unrelated = item(finish);
+    for (const msg of [
+      item({ ...wait, status: "failed" }),
+      item({ ...wait, tool: "listAgents" }),
+      item({ ...wait, agentsStates: {} }),
+      item({ ...wait, agentsStates: { other: { status: "completed" } } }),
+      item({ ...wait, agentsStates: { [start.agentThreadId]: { status: "running" } } }),
+      item({ ...wait, senderThreadId: "other" }),
+      item({ ...wait, receiverThreadIds: ["other"] }),
+      item({ ...finish, agentThreadId: "other" }),
+      item({ ...finish, model: models[1] }),
+      item({ ...finish, reasoningEffort: "max" }),
+      { ...unrelated, params: { ...unrelated.params, threadId: "other" } },
+      { ...unrelated, params: { ...unrelated.params, turnId: "other" } },
+      notification("turn/completed", {
+        threadId: start.agentThreadId,
+        turn: { id: "other", status: "completed" },
+      }),
+    ])
+      await expect(replay(events([...turn([start]), msg]))).rejects.toThrow("Worker completion");
+    await expect(replay(events(turn([start, wait])), [root])).rejects.toThrow();
+  });
+
+  test("a follow-up or escalation requires fresh evidence for the active worker", async () => {
+    await expect(
+      replay(events(turn([start, wait, { ...start, kind: "interacted" }]))),
+    ).rejects.toThrow("closed");
+    const next = {
+      ...start,
+      agentThreadId: "private-second",
+      model: models[1],
+      reasoningEffort: "high",
+    };
+    const extra = sample({
+      ...event,
+      thread_id: next.agentThreadId,
+      agent_id: next.agentThreadId,
+      agent_type: "routed_astra_high",
+      model: models[1],
+    });
+    const pending = turn([start, wait, retry, next]);
+    await expect(replay(events([...pending, item(finish)]), [root, child, extra])).rejects.toThrow(
+      "closed",
+    );
+    const result = await replay(
+      events([...pending, item(finish), item({ ...next, kind: "completed" })]),
+      [root, child, extra],
+    );
+    expect(result.retries).toBe(1);
+    expect(result.participants).toHaveLength(3);
+  });
+
+  test("completion tracking rejects missing starts, interruptions and failures during the grace period", async () => {
+    await expect(replay(events(turn([])))).rejects.toThrow("missing start");
+    await expect(replay(events(turn([start])))).rejects.toThrow("closed");
+    for (const msg of [
+      item({ ...finish, kind: "interrupted" }),
+      item({ ...wait, agentsStates: { [start.agentThreadId]: { status: "errored" } } }),
+      item(start),
+      item(retry),
+      done,
+      notification("model/rerouted", {}),
+      notification("hook/completed", { run: { status: "failed" } }),
+      { method: "approval", id: 12 },
+    ])
+      await expect(replay(events([...turn([start]), msg, item(finish)]))).rejects.toThrow();
+  });
+
+  test("the grace period ends even on a silent stream or continuous unrelated events", async () => {
+    for (const silent of [true, false]) {
+      const release = Promise.withResolvers<void>();
+      async function* pending() {
+        yield* events(turn([start]));
+        if (silent) await release.promise;
+        else
+          for (let i = 0; i < 20; i++) {
+            await Bun.sleep(5);
+            yield JSON.stringify(notification("unrelated", {}));
+          }
+        yield JSON.stringify(item(finish));
+      }
+      try {
+        await expect(replay(pending(), [root, child], 25)).rejects.toThrow("timeout");
+      } finally {
+        release.resolve();
+      }
+    }
+  });
+  test("direct and already verified turns stop immediately", async () => {
+    for (const routed of [false, true]) {
+      const { observer } = evidence(routed ? "routed" : "direct");
+      const items = routed ? [start, finish] : [{ type: "commandExecution", exitCode: 0 }];
+      async function* complete() {
+        yield* events(turn(items));
+        throw Error("Read past turn completion");
+      }
+      const result = await runTrial(
+        "tuning",
+        "routed_sol_low",
+        "/synthetic",
+        complete(),
+        () => {},
+        observer,
+      );
+      expect(result.passed).toBe(true);
+    }
+  });
+
+  test("the frozen pilot reconciles cached input, reasoning, coordinator and both orders", () => {
+    const result = summarize(pilot());
+    expect(result.direct).toMatchObject({ passed: 2, meanTurnMs: 19797, coordinatorCredits: 0 });
+    expect(result.routed).toMatchObject({ passed: 2, meanTurnMs: 30615.5, retries: 0 });
+    expect(result.direct.meanStandardCredits).toBeCloseTo(2.8179, 6);
+    expect(result.routed.meanStandardCredits).toBeCloseTo(1.90786, 6);
+    expect(result.routed.coordinatorCredits).toBeCloseTo(1.738535, 6);
+    expect(result.estimatedSavingsPercent).toBeCloseTo(32.295, 3);
+    const failed = pilot();
+    failed[1]!.correct--;
+    expect(summarize(failed).estimatedSavingsPercent).toBeNull();
+    expect(() => summarize(pilot().slice(1))).toThrow();
+    expect(() => summarize([pilot()[1], pilot()[0], ...pilot().slice(2)])).toThrow();
+    const missing = pilot();
+    missing[1]!.participants.shift();
+    expect(() => summarize(missing)).toThrow();
+  });
+
+  test("one verified escalation includes both workers, even when it erases savings", () => {
+    const next = {
+      ...start,
+      agentThreadId: "private-second",
+      model: models[1],
+      reasoningEffort: "high",
+    };
+    const extra = sample({
+      ...event,
+      thread_id: next.agentThreadId,
+      agent_id: next.agentThreadId,
+      agent_type: "routed_astra_high",
+      model: models[1],
+    });
+    const result = routed([start, finish, retry, next, { ...next, kind: "completed" }])(
+      [root, child, extra],
+      root,
+    );
+    expect(result.retries).toBe(1);
+    expect(result.participants.map((p) => p.profile)).toEqual([
+      "routed_sol_low",
+      "routed_sol_medium",
+      "routed_astra_high",
+    ]);
+    expect(JSON.stringify([root, child, extra, result])).not.toContain("private");
+    const runs = pilot();
+    runs[1]!.retries++;
+    runs[1]!.participants.push(runs[0]!.participants[0]!);
+    const report = summarize(runs);
+    expect(report.routed.retryCredits).toBeCloseTo(2.8347, 6);
+    expect(report.estimatedSavingsPercent).toBeLessThan(0);
+    for (const items of [
+      [retry],
+      [start, finish, next],
+      [start, finish, retry, retry],
+      [start, finish, { ...retry, exitCode: 1 }],
+      [start, finish, { ...retry, aggregatedOutput: "" }],
+      [{ ...start, reasoningEffort: "high" }],
+      [start, finish, retry, { ...next, model: models[0] }],
+    ])
+      expect(() => routed(items)).toThrow();
+  });
+
+  test("missing, duplicate, inconsistent and unrecognized evidence invalidates a run", () => {
+    for (const rows of [
+      [root],
+      [child],
+      [root, null, child],
+      [root, child, child],
+      [root, { ...child, role: "routed_sol_high" }],
+      [root, child, { ...child, thread: "other", request: "stray" }],
+      [{ ...root, turn: "other" }, child],
+      [root, { ...child, model: models[1] }],
+    ])
+      expect(() => routed()(rows, root)).toThrow();
+    expect(() => routed()([root, child], { ...root, outputTokens: 21 })).toThrow();
+    expect(() => routed([start])([root, child], root)).toThrow();
+    expect(() => routed([start, finish, retry])([root, child], root)).toThrow();
+    for (const bad of [
+      { status: "failed" },
+      { token_usage: null },
+      { model: "unknown" },
+      { token_usage: { ...event.token_usage, cached_input_tokens: 101 } },
+      { agent_type: "routed_sol_medium", agent_id: "wrong" },
+    ])
+      expect(() => sample({ ...event, ...bad })).toThrow();
+  });
+
+  test("only explicit worker mode can start Codex and offline replay needs no login", () => {
+    for (const args of [
+      [],
+      ["--offline"],
+      ["--workers", "extra"],
+      ["--workers", "coding", "extra"],
+      ["--replay"],
+      ["--live"],
+    ]) {
+      const child = Bun.spawnSync(
+        [process.execPath, "--no-env-file", join(import.meta.dir, "benchmark.ts"), ...args],
+        {
+          env: { PATH: "", HOME: fixture() },
+          stdout: "pipe",
+          stderr: "pipe",
+        },
+      );
+      if (args[0] === "--offline") {
+        expect(child.exitCode).toBe(0);
+        expect(JSON.parse(child.stdout.toString())).toEqual(summarize(pilot()));
+      } else {
+        expect(child.exitCode).toBe(1);
+        expect(child.stderr.toString()).toContain("subscription capacity");
+        expect(child.stdout.length).toBe(0);
+      }
+    }
+  });
+});
+
+describe("realistic coding benchmark", () => {
+  const runs = () =>
+    codingTasks.flatMap((task) =>
+      structuredClone(subscriptionPilot).map((row) => ({ ...row, task, correct: 8, checks: 8 })),
+    );
+  test("each disposable project exposes a caller and contract, keeping cases and solutions outside", () => {
+    for (const task of codingTasks) {
+      const cwd = fixture();
+      writeCodingProject(task, cwd);
+      expect(readdirSync(cwd).sort()).toEqual([
+        ".git",
+        "CONTRACT.md",
+        "example.js",
+        "transform.js",
+      ]);
+      const source = readFileSync(join(cwd, "transform.js"), "utf8");
+      expect(source).toContain(codingSpecs[task].original);
+      expect(source).not.toContain(references[task]);
+      expect(codingRequest(task).outputSchema.required).toEqual(["body"]);
+      const run = Bun.spawnSync([process.execPath, "--no-env-file", "example.js"], {
+        cwd,
+        stderr: "pipe",
+        stdout: "pipe",
+      });
+      expect(run.exitCode).toBe(0);
+    }
+  });
+
+  test.skipIf(process.platform !== "darwin")(
+    "hidden cases detect the broken code, mutations, malformed answers and host access",
+    async () => {
+      let path = "";
+      await withGrader(async (grader) => {
+        path = grader;
+        expect(checkCoding(grader).map((t) => [t.originalPassed, t.referencePassed])).toEqual([
+          [2, 8],
+          [0, 8],
+          [3, 8],
+        ]);
+        for (const value of [
+          null,
+          { body: "return input;", extra: "private" },
+          { body: "return (" },
+          { body: "import fs from 'node:fs'" },
+          { body: "return process.env" },
+          { body: "undeclared = 1;" + references.deployments },
+          { body: "return [];\0wrong" },
+        ]) {
+          expect(grade(grader, "deployments", value)).toEqual({
+            correct: 0,
+            checks: 8,
+            passed: false,
+          });
+        }
+        const mutation = grade(grader, "deployments", {
+          body: "input.reverse();" + references.deployments,
+        });
+        expect(mutation.passed).toBe(false);
+        expect(
+          grade(grader, "csv", {
+            body:
+              'if(typeof Bun!=="undefined"||typeof fetch!=="undefined"||typeof require!=="undefined")throw Error();' +
+              references.csv,
+          }).passed,
+        ).toBe(true);
+      });
+      expect(existsSync(path)).toBe(false);
+    },
+    20000,
+  );
+
+  test.skipIf(process.platform !== "darwin")(
+    "grading rejects values and mutations that JSON would silently normalize",
+    async () => {
+      await withGrader(async (grader) => {
+        for (const cursor of ["NaN", "Infinity", "-Infinity"]) {
+          const body = references.pagination.replace(": null", ": " + cursor);
+          // Only the three cases with another page return a valid cursor.
+          expect(grade(grader, "pagination", { body }).correct).toBe(3);
+        }
+        for (const edit of [
+          "input.cache = undefined;",
+          "input.rows[0].extra = undefined;",
+          "input.rows.cached = true;",
+          "Object.defineProperty(input, 'hidden', { value: 1 });",
+        ]) {
+          expect(grade(grader, "pagination", { body: edit + references.pagination }).correct).toBe(
+            0,
+          );
+        }
+        for (const edit of ["input.byService = {};", "input[Symbol()] = 1;"]) {
+          expect(
+            grade(grader, "deployments", { body: edit + references.deployments }).correct,
+          ).toBe(0);
+        }
+        for (const extra of [
+          "extra: undefined,",
+          "get extra() { return undefined },",
+          "[Symbol()]: 0,",
+        ]) {
+          const body = references.pagination.replace("return {ids:", "return {" + extra + "ids:");
+          expect(grade(grader, "pagination", { body }).correct).toBe(0);
+        }
+        const disguised = `return { toJSON() { ${references.deployments} } };`;
+        expect(grade(grader, "deployments", { body: disguised }).correct).toBe(0);
+      });
+    },
+    20000,
+  );
+
+  test("scoring requires two complete reversed pairs per task and keeps the pilot separate", () => {
+    const full = runs();
+    const report = summarizeCoding(full);
+    expect(report.tasks.map((t) => t.task)).toEqual([...codingTasks]);
+    expect(report.overall.direct.passed).toBe(6);
+    expect(report.overall.routed.passed).toBe(6);
+    expect(report.overall.estimatedSavingsPercent).toBeCloseTo(
+      summarize(subscriptionPilot).estimatedSavingsPercent!,
+      6,
+    );
+    for (const values of [
+      full.slice(1),
+      [...full, full[0]],
+      full.toReversed(),
+      [...full.slice(0, 4), ...full.slice(0, 4), ...full.slice(8)],
+      subscriptionPilot,
+    ])
+      expect(() => summarizeCoding(values)).toThrow();
+    expect(() => summarize(full.slice(0, 4))).toThrow();
+    full[4]!.checks = 5;
+    full[4]!.correct = 5;
+    expect(() => summarizeCoding(full)).toThrow();
+  });
+
+  test("replay recomputes results from scores, suppressing task and overall savings on a failure", () => {
+    const rows = runs();
+    rows[6]!.correct = 7;
+    const result = summarizeCoding(rows);
+    expect(result.tasks[1]!.estimatedSavingsPercent).toBeNull();
+    expect(result.tasks[0]!.estimatedSavingsPercent).not.toBeNull();
+    expect(result.overall.estimatedSavingsPercent).toBeNull();
+    expect(result.overall.routed.passed).toBe(5);
+    const replay = (data: unknown[]) =>
+      Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          join(import.meta.dir, "benchmark.ts"),
+          "--replay",
+          "coding",
+        ],
+        {
+          stdin: Buffer.from(data.map((r) => JSON.stringify(r)).join("\n")),
+          env: { HOME: fixture(), PATH: "" },
+          stderr: "pipe",
+          stdout: "pipe",
+        },
+      );
+    expect(
+      JSON.parse(replay([...rows, { overall: { estimatedSavingsPercent: 99 } }]).stdout.toString()),
+    ).toEqual(result);
+    const interrupted = replay(rows.slice(0, 11));
+    expect(interrupted.exitCode).toBe(1);
+    expect(interrupted.stdout.length).toBe(0);
+  });
+});
+
 describe("worker outcome trials", () => {
   test("the frozen answers match independent enumeration, including optimal ties", () => {
     const diagnosis = diagnosisKey();
@@ -859,6 +1421,42 @@ describe("routing visibility and usage", () => {
       classified(root, ["hook"], 'rmSync(".codex/agents/routed_sol_low.toml");').decision,
     ).toBe("block");
   });
+  test("Team storage refuses visible Git metadata and still allows opting out", async () => {
+    const root = join(fixture(), "checkout");
+    const metadata = join(root, "metadata");
+    mkdirSync(root);
+    expect(
+      Bun.spawnSync(["git", "init", "-q", "--separate-git-dir", metadata, root]).exitCode,
+    ).toBe(0);
+    const { settingsPath } = install(root);
+    const project = projectPaths(root);
+    await expect(main(["history", "on", root])).rejects.toThrow("inside the working tree");
+    const note = '{"history":true, "followUps":true, "context":"synthetic note"}';
+    writeFileSync(settingsPath, note);
+    chmodSync(settingsPath, 0o640);
+    await expect(main(["execution", "on", root])).rejects.toThrow("inside the working tree");
+    expect(() => record(project, route, "hook")).toThrow("inside the working tree");
+    expect(() => stats(project)).toThrow("inside the working tree");
+    expect(() => openFollowUps(project, "chat", "one", "")).toThrow("inside the working tree");
+    const result = classified(root, ["hook"]);
+    expect(result.systemMessage).toContain("history unavailable");
+    expect(result.systemMessage).toContain("cache unavailable");
+    expect(result.hookSpecificOutput.additionalContext).toContain(route.name);
+    expect(readdirSync(metadata).filter((f) => f.startsWith("codex-router"))).toEqual([]);
+    const unsafe = Bun.spawnSync([...cli, "history", "off"], {
+      cwd: root,
+      env: { PATH: process.env.PATH, TMPDIR: root },
+      stderr: "pipe",
+    });
+    expect(unsafe.exitCode).toBe(1);
+    expect(unsafe.stderr.toString()).toContain("Cannot safely stage");
+    expect(readFileSync(settingsPath, "utf8")).toBe(note);
+    await main(["history", "off", root]);
+    expect(readFileSync(settingsPath, "utf8")).toBe(note.replace("true", "false"));
+    expect(statSync(settingsPath).mode & 0o777).toBe(0o640);
+    expect(readdirSync(metadata).filter((f) => f.startsWith("codex-router"))).toEqual([]);
+  });
+
   test("disabling history during a request skips persistence for hooks, manual routes and retries", async () => {
     for (const mode of ["team", "personal"] as const) {
       const root = fixture();
@@ -952,9 +1550,12 @@ describe("routing visibility and usage", () => {
     const run = (...args: string[]) => Bun.spawnSync([...cli, ...args], { cwd });
     expect(JSON.parse(run("stats").stdout.toString()).history).toBe("off");
     expect(JSON.parse(run("history", "on").stdout.toString()).changed).toBe(true);
+    expect(JSON.parse(run("execution", "on").stdout.toString()).changed).toBe(true);
+    observe(completed(cwd, { model: models[1] }));
     record(projectPaths(cwd), high, "hook");
     const piped = JSON.parse(run("stats", "--days", "7").stdout.toString());
     expect(piped.totals.requests).toBe(1);
+    expect(piped.recentWorkerTurns[0].modelMatchesRole).toBe(false);
     for (const args of [
       ["stats", "--days"],
       ["stats", "--days", "0"],
@@ -990,12 +1591,200 @@ describe("routing visibility and usage", () => {
             "1 of 1",
             "Recent selections",
             "Check execution in Codex",
+            "Observed model",
+            "model mismatch",
+            "cannot verify effort",
           ])
             expect(output).toContain(label);
       } finally {
         proc.terminal?.close();
       }
     }
+  });
+});
+
+function completed(cwd: string, overrides: Record<string, unknown> = {}) {
+  return JSON.stringify({
+    hook_event_name: "PostModelRequest",
+    kind: "sampling",
+    status: "completed",
+    cwd,
+    session_id: "private-session",
+    turn_id: "private-turn",
+    thread_id: "private-child",
+    agent_id: "private-child",
+    agent_type: route.name,
+    model: route.model,
+    request_id: "private-request",
+    attempt_number: 1,
+    response_id: "private-response",
+    transcript_path: "private-transcript",
+    error: "private-error",
+    prompt: "private-prompt",
+    token_usage: { input_tokens: 1234 },
+    ...overrides,
+  });
+}
+describe("worker execution visibility", () => {
+  for (const mode of ["personal", "team"] as const) {
+    test(`${mode} execution tracking is opt-in, reversible and independent of selections`, async () => {
+      const root = fixture();
+      const project = projectPaths(root);
+      const db = join(project.gitDir, "codex-router.sqlite");
+      const { settingsPath } = install(root, mode);
+      expect(status(root)).toMatchObject({ execution: false });
+      await expect(main(["execution", "on", root])).rejects.toThrow("history on");
+      await main(["history", "on", root]);
+      observe(completed(root));
+      expect(existsSync(db)).toBe(false);
+      const settings = readFileSync(settingsPath);
+      const original = snapshot(root);
+      const path = join(root, hookName);
+      const originalHooks = JSON.parse(readFileSync(path, "utf8")).hooks;
+      chmodSync(path, 0o640);
+      expect(await main(["execution", "on", root])).toMatchObject({
+        execution: true,
+        changed: true,
+        mode,
+      });
+      expect(await main(["execution", "on", root])).toMatchObject({ changed: false });
+      const enabled = JSON.parse(readFileSync(path, "utf8")).hooks;
+      expect(enabled.UserPromptSubmit).toEqual(originalHooks.UserPromptSubmit);
+      expect(enabled.PostModelRequest[0].hooks[0]).toMatchObject({
+        command: '"$HOME/.local/bin/codex-router" observe',
+        async: true,
+      });
+      expect(statSync(path).mode & 0o777).toBe(0o640);
+      expect(readFileSync(settingsPath)).toEqual(settings);
+      expect(status(root)).toMatchObject({ execution: true });
+      expect(existsSync(db)).toBe(false);
+      observe(completed(root));
+      observe(completed(root, { request_id: "private-another" }));
+      expect(stats(project)).toMatchObject({
+        workerTurns: 1,
+        recentWorkerTurns: [{ role: route.name, model: route.model, modelMatchesRole: true }],
+        totals: { requests: 0 },
+      });
+      record(project, route, "route");
+      record(project, route, "retry");
+      record(project, route, "hook");
+      expect(stats(project)).toMatchObject({
+        workerTurns: 1,
+        totals: { requests: 3, submissions: 1, retries: 1, manual: 1 },
+      });
+      expect(readFileSync(db).includes("private-")).toBe(false);
+      const saved = readFileSync(db);
+      await main(["history", "off", root]);
+      observe(completed(root, { turn_id: "late" }));
+      expect(readFileSync(db)).toEqual(saved);
+      await main(["history", "on", root]);
+      await main(["execution", "off", root]);
+      expect(snapshot(root)).toEqual(original);
+      observe(completed(root, { turn_id: "late" }));
+      expect(readFileSync(db)).toEqual(saved);
+      await main(["execution", "on", root]);
+      remove(root);
+      observe(completed(root, { turn_id: "after-remove" }));
+      expect(stats(project)).toMatchObject({ history: "uninstalled", workerTurns: 1 });
+      expect(readFileSync(db)).toEqual(saved);
+    });
+  }
+  test("requires a completed sampling request for a known child role", async () => {
+    const root = fixture();
+    install(root);
+    await main(["history", "on", root]);
+    await main(["execution", "on", root]);
+    for (const fields of [
+      { status: "failed" },
+      { status: "cancelled" },
+      { kind: "background_compaction" },
+      { kind: "foreground_compaction" },
+      { hook_event_name: "SubagentStart" },
+      { hook_event_name: "SubagentStop" },
+      { hook_event_name: "PreModelRequest" },
+      { agent_id: undefined },
+      { thread_id: "different" },
+      { session_id: "private-child" },
+      { agent_type: "default" },
+      { agent_type: "routed_unknown" },
+      { turn_id: "" },
+      { model: null },
+      { cwd: "." },
+    ])
+      observe(completed(root, fields));
+    const project = projectPaths(root);
+    expect(existsSync(join(project.gitDir, "codex-router.sqlite"))).toBe(false);
+    observe(completed(root, { model: models[1] }));
+    expect(stats(project).recentWorkerTurns[0]).toMatchObject({
+      role: route.name,
+      model: models[1],
+    });
+    observe(completed(root));
+    observe(
+      completed(root, {
+        thread_id: "private-second",
+        agent_id: "private-second",
+        model: "private-model",
+      }),
+    );
+    observe(completed(root, { session_id: "private-other" }));
+    expect(stats(project)).toMatchObject({
+      workerTurns: 3,
+      recentWorkerTurns: [
+        { model: route.model },
+        { model: "other", modelMatchesRole: null },
+        { model: "mixed", modelMatchesRole: null },
+      ],
+    });
+    const path = join(project.gitDir, "codex-router.sqlite");
+    expect(readFileSync(path).includes("private-")).toBe(false);
+    const db = new Database(path);
+    db.run("UPDATE worker_turns SET created_at='2000-01-01 00:00:00' WHERE model='other'");
+    db.close();
+    expect(stats(project, 7)).toMatchObject({
+      workerTurns: 2,
+      recentWorkerTurns: [{ model: route.model }, { model: "mixed" }],
+    });
+    expect(stats(project).workerTurns).toBe(3);
+  });
+  test("rejects hook or manifest drift and ignores a stale observer without exposing events", async () => {
+    const root = fixture();
+    install(root);
+    await main(["history", "on", root]);
+    const file = join(root, hookName);
+    const original = readFileSync(file);
+    await main(["execution", "on", root]);
+    const enabled = readFileSync(file);
+    writeFileSync(file, original);
+    await expect(main(["execution", "off", root])).rejects.toThrow("hook");
+    expect(() => remove(root)).toThrow("edited");
+    const run = (input: string) =>
+      Bun.spawnSync(
+        [process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts"), "observe"],
+        {
+          cwd: root,
+          stdin: Buffer.from(input),
+          env: { PATH: process.env.PATH, DECISIONS_API_KEY: "private-invalid key" },
+        },
+      );
+    for (const input of [completed(root), "private-broken"]) {
+      const result = run(input);
+      expect(result.exitCode).toBe(0);
+      expect(result.stdout.length).toBe(0);
+      expect(result.stderr.toString()).not.toContain("private");
+    }
+    const db = join(projectPaths(root).gitDir, "codex-router.sqlite");
+    expect(existsSync(db)).toBe(false);
+    writeFileSync(file, enabled);
+    const outside = join(fixture(), "outside");
+    writeFileSync(outside, "safe");
+    symlinkSync(outside, db);
+    expect(run(completed(root)).exitCode).toBe(0);
+    expect(readFileSync(outside, "utf8")).toBe("safe");
+    rmSync(db);
+    expect(run(completed(root)).stderr.length).toBe(0);
+    expect(stats(projectPaths(root)).workerTurns).toBe(1);
+    await expect(main(["execution", "maybe", root])).rejects.toThrow("Usage");
   });
 });
 
@@ -1021,6 +1810,124 @@ describe("Git installation modes", () => {
     return result.stdout.toString();
   }
   const changes = (root: string) => git(root, "status", "--porcelain", "--untracked-files=all");
+
+  for (const mode of ["personal", "team"] as const) {
+    test(`${mode} reinstall previews, reuses and safely resets retained settings`, async () => {
+      const root = fixture();
+      const { gitDir } = projectPaths(root);
+      const args = ["init", "--" + mode, root];
+      const { settingsPath } = install(root, mode);
+      const defaults = readFileSync(settingsPath, "utf8");
+      writeFileSync(settingsPath, '{ "context" : "private fixture", "followUps": true }\n');
+      chmodSync(settingsPath, 0o640);
+      await main(["history", "on", root]);
+      const saved = readFileSync(settingsPath, "utf8");
+      remove(root);
+      const before = snapshot(root);
+      const metadata = readdirSync(gitDir);
+      const preview = await main([...args, "--dry-run"]);
+      expect(preview).toMatchObject({ settingsAction: "choose", canInstall: true });
+      expect(JSON.stringify(preview)).not.toContain("private fixture");
+      await expect(main([...args, "--dry-run", "--reset-settings"])).resolves.toMatchObject({
+        settingsAction: "reset",
+      });
+      expect(() => install(root, mode)).toThrow("--reuse-settings");
+      expect(snapshot(root)).toEqual(before);
+      expect(readdirSync(gitDir)).toEqual(metadata);
+      const inode = statSync(settingsPath).ino;
+      const result = await main([...args, "--reuse-settings"]);
+      expect(result).toMatchObject({ settingsAction: "reuse", mode });
+      expect(JSON.stringify(result)).not.toContain("private fixture");
+      expect(readFileSync(join(root, manifestName), "utf8")).not.toContain("private fixture");
+      expect(statSync(settingsPath).ino).toBe(inode);
+      expect(readFileSync(settingsPath, "utf8")).toBe(saved);
+      expect(status(root)).toMatchObject({ history: true, followUps: true });
+      expect(routingConfig(projectPaths(root), root).context).toBe("private fixture");
+      expect(remove(root).retainedEditedSettings).toBe(true);
+      expect(snapshot(root)).toEqual(before);
+      const reset = await main([...args, "--reset-settings"]);
+      if (!reset || !("backupPath" in reset) || !reset.backupPath) throw Error("Missing backup");
+      const backup = reset.backupPath;
+      expect(dirname(backup)).toBe(gitDir);
+      expect(statSync(backup).mode & 0o777).toBe(0o600);
+      expect(readFileSync(backup, "utf8")).toBe(saved);
+      expect(readFileSync(settingsPath, "utf8")).toBe(defaults);
+      expect(statSync(settingsPath).mode & 0o777).toBe(0o640);
+      expect(status(root)).toMatchObject({
+        history: false,
+        followUps: false,
+        contextConfigured: false,
+      });
+      expect(remove(root).retainedEditedSettings).toBe(false);
+      expect(readFileSync(backup, "utf8")).toBe(saved);
+      expect(existsSync(settingsPath)).toBe(false);
+      writeFileSync(settingsPath, defaults);
+      install(root, mode, "reuse");
+      expect(remove(root).retainedEditedSettings).toBe(true);
+      expect(readFileSync(settingsPath, "utf8")).toBe(defaults);
+    });
+
+    test(`${mode} reinstall rejects another checkout at the same path with identical settings`, async () => {
+      for (const swap of ["checkout", "metadata"]) {
+        const base = fixture();
+        const root = join(base, "current");
+        const replacement = join(base, "replacement");
+        for (const path of [root, replacement]) {
+          git(base, "init", "-q", path);
+          const { settingsPath } = install(path, mode);
+          writeFileSync(settingsPath, '{"history":true}');
+          remove(path);
+        }
+        const before = snapshot(replacement);
+        await expect(
+          interactiveInstall(root, mode, async () => {
+            const sub = swap === "checkout" ? "" : ".git";
+            renameSync(join(root, sub), join(base, "original"));
+            renameSync(join(replacement, sub), join(root, sub));
+            return swap === "checkout" ? "reset" : "reuse";
+          }),
+        ).rejects.toThrow("checkout or settings changed");
+        expect(snapshot(root)).toEqual(before);
+        expect(status(root).installed).toBe(false);
+        expect(readdirSync(projectPaths(root).gitDir).some((f) => f.includes("backup"))).toBe(
+          false,
+        );
+        if (mode === "personal")
+          expect(readFileSync(join(root, ".git/codex-router-settings.json"), "utf8")).toBe(
+            '{"history":true}',
+          );
+      }
+    }, 15000);
+
+    test(`${mode} reinstall rejects invalid, redirected or concurrently edited settings`, async () => {
+      const root = fixture();
+      expect(() => install(root, mode, "reuse")).toThrow("No existing");
+      const { settingsPath } = install(root, mode);
+      remove(root);
+      writeFileSync(settingsPath, '{"other":"unrelated"}');
+      expect(() => install(root, mode, "reset")).toThrow("Invalid");
+      expect(readFileSync(settingsPath, "utf8")).toBe('{"other":"unrelated"}');
+      rmSync(settingsPath);
+      const outside = join(fixture(), "unrelated");
+      writeFileSync(outside, "{}");
+      symlinkSync(outside, settingsPath);
+      expect(() => install(root, mode, "reuse")).toThrow("symbolic link");
+      expect(() => install(root, mode, "reset")).toThrow("symbolic link");
+      rmSync(settingsPath);
+      writeFileSync(settingsPath, "{}");
+      await expect(
+        interactiveInstall(root, mode, async () => {
+          writeFileSync(settingsPath, '{"history":true}');
+          return "reset";
+        }),
+      ).rejects.toThrow("settings changed");
+      expect(readFileSync(settingsPath, "utf8")).toBe('{"history":true}');
+      expect(status(root).installed).toBe(false);
+      expect(readdirSync(projectPaths(root).gitDir).some((name) => name.includes("backup"))).toBe(
+        false,
+      );
+    });
+  }
 
   test("personal settings survive a branch that tracks team settings and never read its notes", async () => {
     const root = fixture();
@@ -1051,7 +1958,7 @@ describe("Git installation modes", () => {
     remove(root);
     expect(existsSync(join(root, ignore))).toBe(false);
     expect(readFileSync(settingsPath, "utf8")).toContain("synthetic private note");
-    expect(() => install(root, "personal")).toThrow("would be overwritten");
+    expect(() => install(root, "personal")).toThrow("--reuse-settings");
   });
 
   test("an interrupted history edit leaves no stageable copy of settings", () => {
@@ -1244,20 +2151,37 @@ exec /usr/bin/git "$@"
       { mode: 0o755 },
     );
     const before = snapshot(root);
-    const result = Bun.spawnSync(
-      [
-        process.execPath,
-        "--no-env-file",
-        join(import.meta.dir, "../src/cli.ts"),
-        "init",
-        "--personal",
-      ],
-      { cwd: root, env: { PATH: `${bin}:/usr/bin:/bin` } },
-    );
+    const attempt = (...extra: string[]) =>
+      Bun.spawnSync(
+        [
+          process.execPath,
+          "--no-env-file",
+          join(import.meta.dir, "../src/cli.ts"),
+          "init",
+          "--personal",
+          ...extra,
+        ],
+        { cwd: root, env: { PATH: `${bin}:/usr/bin:/bin` } },
+      );
+    const result = attempt();
     expect(result.exitCode).toBe(1);
     expect(result.stderr.toString()).toContain("requires Git to ignore");
     expect(snapshot(root)).toEqual(before);
-    expect(existsSync(join(root, ".git/codex-router-settings.json"))).toBe(false);
+    const path = join(root, ".git/codex-router-settings.json");
+    expect(existsSync(path)).toBe(false);
+    const note = '{"context":"private rollback note"}';
+    writeFileSync(path, note);
+    chmodSync(path, 0o640);
+    const metadata = readdirSync(dirname(path));
+    for (const flag of ["--reset-settings", "--reuse-settings"]) {
+      const failed = attempt(flag);
+      expect(failed.exitCode).toBe(1);
+      expect(failed.stderr.toString()).toContain("requires Git to ignore");
+      expect(snapshot(root)).toEqual(before);
+      expect(readFileSync(path, "utf8")).toBe(note);
+      expect(statSync(path).mode & 0o777).toBe(0o640);
+      expect(readdirSync(dirname(path))).toEqual(metadata);
+    }
   });
 
   test("linked worktrees keep independent personal installations and exclusions", () => {
@@ -1266,10 +2190,22 @@ exec /usr/bin/git "$@"
     const other = join(fixture(), "linked");
     git(root, "worktree", "add", "-q", "--detach", other);
     const before = snapshot(other);
-    install(other, "personal");
+    const mainSettings = install(root, "personal").settingsPath;
+    writeFileSync(mainSettings, '{"context":"main only"}');
+    remove(root);
+    const { settingsPath } = install(other, "personal");
+    writeFileSync(settingsPath, '{"context":"linked only"}');
+    remove(other);
+    install(other, "personal", "reuse");
+    expect(routingConfig(projectPaths(other), other).context).toBe("linked only");
+    remove(other);
+    const { backupPath } = install(other, "personal", "reset");
+    expect(dirname(backupPath!)).toBe(projectPaths(other).gitDir);
+    expect(readFileSync(backupPath!, "utf8")).toBe('{"context":"linked only"}');
+    expect(readFileSync(mainSettings, "utf8")).toBe('{"context":"main only"}');
     expect(changes(other)).toBe("");
     expect(status(other)).toMatchObject({ mode: "personal" });
-    mkdirSync(join(root, ".codex"));
+    mkdirSync(join(root, ".codex"), { recursive: true });
     writeFileSync(join(root, hookName), "{}");
     expect(changes(root)).toContain("?? " + hookName);
     remove(other);
@@ -1336,6 +2272,8 @@ exec /usr/bin/git "$@"
       ["--team", "--personal"],
       ["--personal", "--personal"],
       ["--dry-run", "--dry-run"],
+      ["--reuse-settings", "--reset-settings"],
+      ["--reuse-settings", "--reuse-settings"],
       ["--other"],
     ])
       await expect(main(["init", ...flags, root])).rejects.toThrow("Usage");
@@ -1430,6 +2368,42 @@ describe("offline doctor", () => {
       expect(JSON.stringify(report)).not.toContain("private data");
     }
     expect(reads()).toBe(0);
+  });
+
+  test("moving active Team metadata into the checkout stops observation and credential lookup", async () => {
+    const { options, reads } = environment();
+    const root = fixture();
+    install(root);
+    await main(["history", "on", root]);
+    await main(["execution", "on", root]);
+    const metadata = join(root, "metadata");
+    renameSync(join(root, ".git"), metadata);
+    writeFileSync(join(root, ".git"), "gitdir: metadata\n");
+    const report = await doctor(root, options);
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({ id: "storage", status: "fail" }),
+    );
+    expect(reads()).toBe(0);
+    const observeOnce = () =>
+      Bun.spawnSync(
+        [process.execPath, "--no-env-file", join(import.meta.dir, "../src/cli.ts"), "observe"],
+        {
+          cwd: root,
+          stdin: Buffer.from(completed(root)),
+          stderr: "pipe",
+        },
+      );
+    const result = observeOnce();
+    expect(result.exitCode).toBe(0);
+    expect(result.stderr.toString()).toContain("Could not record worker activity");
+    expect(existsSync(join(metadata, "codex-router.sqlite"))).toBe(false);
+    const retained = join(metadata, "codex-router.sqlite");
+    writeFileSync(retained, "preserve");
+    await main(["history", "off", root]);
+    expect(observeOnce().stderr.length).toBe(0);
+    await main(["execution", "off", root]);
+    expect(status(root)).toMatchObject({ history: false, execution: false });
+    expect(readFileSync(retained, "utf8")).toBe("preserve");
   });
   test("reports simultaneous project failures and skips secrets without repairing anything", async () => {
     const { options, reads } = environment();
@@ -2867,6 +3841,17 @@ describe("CLI presentation", () => {
     expect(JSON.parse(run("init")).workers).toBe(10);
     expect(JSON.parse(run("status")).installed).toBe(true);
     expect(JSON.parse(run("remove")).removed).toBe(true);
+    run("init", "--personal");
+    run("history", "on");
+    run("remove");
+    const blocked = Bun.spawnSync([...cli, "init", "--personal"], { cwd, stdin: "ignore" });
+    expect(blocked.exitCode).toBe(1);
+    expect(blocked.stderr.toString()).toContain("--reuse-settings");
+    expect(blocked.stderr.toString()).toContain("--reset-settings");
+    expect(blocked.stdout.length).toBe(0);
+    expect(JSON.parse(run("init", "--personal", "--dry-run")).settingsAction).toBe("choose");
+    expect(JSON.parse(run("init", "--personal", "--reuse-settings")).settingsAction).toBe("reuse");
+    expect(JSON.parse(run("status")).history).toBe(true);
   });
 
   test("a narrow terminal stacks commands above their descriptions", async () => {
@@ -2898,15 +3883,19 @@ describe("interactive setup", () => {
       firstRun = false,
       sharedOnly = false,
       noColor = false,
+      environmentKey = false,
+      json = false,
       inputTokens,
     }: {
       root?: string;
       firstRun?: boolean;
       sharedOnly?: boolean;
       noColor?: boolean;
+      environmentKey?: boolean;
+      json?: boolean;
       inputTokens?: number;
     },
-    ...inputs: (string | [waitFor: string, input: string])[]
+    ...inputs: (string | [waitFor: string, input: string | (() => string)])[]
   ) {
     const module = JSON.stringify(join(import.meta.dir, "../src/credentials.ts"));
     const response = {
@@ -2915,10 +3904,12 @@ describe("interactive setup", () => {
     };
     const script = `
       import { setup } from ${module};
+      import { formatResult } from ${JSON.stringify(join(import.meta.dir, "../src/terminal.ts"))};
       try {
-        await setup({
+        const result = await setup({
           root: ${JSON.stringify(root)},
           sharedOnly: ${sharedOnly},
+          env: ${environmentKey} ? "synthetic-env" : undefined,
           store: {
             get: async name => !${firstRun} && name === "router" ? "synthetic-old" : null,
             set: async (name,value) => { if (value !== "synthetic-input") throw Error(); console.log("write-ok", name === "router" ? "default" : "project"); },
@@ -2928,6 +3919,7 @@ describe("interactive setup", () => {
             return Response.json(${JSON.stringify(response)});
           }
         });
+        console.log(formatResult(result, ${json}));
       } catch (e) { console.log(e.message); }
       console.log(process.stdin.isRaw ? "still raw" : "restored");
     `;
@@ -2946,7 +3938,7 @@ describe("interactive setup", () => {
           const [suffix, input] = typeof step === "string" ? ["› ", step] : step;
           if (Bun.stripANSI(output).endsWith(suffix)) {
             inputs.shift();
-            terminal.write(input);
+            terminal.write(typeof input === "string" ? input : input());
           }
         },
       },
@@ -2980,6 +3972,9 @@ describe("interactive setup", () => {
     expect(output).not.toContain("test-sent");
     expect(output).toContain("Paste your OpenAI API key");
     expect(output).toContain("To enable routing, run codex-router setup");
+    expect(output).toContain("API key setup complete");
+    expect(output).toMatch(/API key +Default · macOS Keychain/);
+    expect(output).toMatch(/Routing +No project changes/);
     expect(output).not.toContain("Shared key only");
     expect(output).not.toContain("enable routing in this project?");
   });
@@ -2994,6 +3989,8 @@ describe("interactive setup", () => {
     expect(output).toContain("billing/credit-grants");
     expect(output).toContain("$0.10");
     expect(output).not.toContain("write-ok");
+    expect(output).toMatch(/Routing +No project changes/);
+    expect(output).not.toContain("approve it");
   });
   const down = "\x1b[B",
     up = "\x1b[A";
@@ -3004,6 +4001,7 @@ describe("interactive setup", () => {
     expect(output).toContain("Decisions → Request");
     expect(output).toContain("812 input tokens");
     expect(output).toContain("Estimated test cost · $0.0000812");
+    expect(output).toMatch(/Key test +Verified/);
     expect(output).toContain("https://platform.openai.com/usage");
     expect(output).not.toContain("synthetic-input");
     expect(output.match(/test-sent/g)).toHaveLength(1);
@@ -3021,7 +4019,7 @@ describe("interactive setup", () => {
       ["\b", "\r"],
     );
     expect(raw).toContain("Skip test");
-    expect(raw).toContain("Verification skipped.");
+    expect(raw).toMatch(/Key test +Skipped/);
     expect(raw).not.toContain("write-ok");
     expect(raw).not.toContain("test-sent");
     expect(raw).not.toContain("•");
@@ -3046,14 +4044,14 @@ describe("interactive setup", () => {
     expect(output).toContain("❯ [2]");
     expect(output).toContain("› This project only");
     expect(output).toContain("write-ok project");
-    expect(output).toContain("Verification skipped.");
-    expect(output).toContain("Routing remains disabled.");
+    expect(output).toMatch(/Key test +Skipped/);
+    expect(output).toMatch(/Routing +Off/);
     expect(snapshot(root)).toEqual([]);
   });
   test("typing a shortcut or changing the selection replaces the previous choice", async () => {
     const output = await terminalSetup({}, down, "yes\r", "verify", ["› verify", up + "\r"]);
     expect(output).toContain("yes  Keep default key");
-    expect(output).toContain("Verification skipped.");
+    expect(Bun.stripANSI(output)).toMatch(/Key test +Skipped/);
     expect(output).not.toContain("test-sent");
     expect(output).not.toContain("write-ok");
   });
@@ -3073,7 +4071,7 @@ describe("interactive setup", () => {
       expect(invalid).not.toContain("test-sent");
     }
     const trailing = await terminalSetup({}, "\r", "\r" + down);
-    expect(trailing).toContain("Verification skipped.");
+    expect(Bun.stripANSI(trailing)).toMatch(/Key test +Skipped/);
     expect(trailing).not.toContain("test-sent");
   });
   test("keys stay masked and invalid pastes never appear in choice prompts", async () => {
@@ -3095,23 +4093,120 @@ describe("interactive setup", () => {
   });
   test("project activation requires separate confirmation and is skipped after installation", async () => {
     const root = fixture();
-    const declined = await terminalSetup({ root }, "no\r", "synthetic-input\r", "1\r", "\r", "\r");
-    expect(declined).toContain("This project will use its own API key.");
-    expect(declined).toContain("Routing remains disabled.");
+    const declined = Bun.stripANSI(
+      await terminalSetup({ root }, "no\r", "synthetic-input\r", "1\r", "\r", "\r"),
+    );
+    expect(declined).toMatch(/API key +This project · macOS Keychain/);
+    expect(declined).toMatch(/Routing +Off/);
+    expect(declined).toContain("codex-router init --personal");
+    expect(declined).toContain("codex-router init --team");
+    expect(declined).not.toContain("approve it");
     expect(snapshot(root)).toEqual([]);
-    const enabled = await terminalSetup({ root }, "yes\r", "\r", down + "\r");
-    expect(enabled).toContain("This project will use the default API key.");
+    const enabled = Bun.stripANSI(await terminalSetup({ root }, "yes\r", "\r", down + "\r"));
+    expect(enabled).toMatch(/API key +Default · macOS Keychain/);
     expect(enabled).toContain("enable routing in this project");
     expect(enabled).toContain("Personal · This checkout only");
+    expect(enabled).toContain("Setup complete");
+    expect(enabled).toMatch(/Routing +Installed/);
+    expect(enabled).toMatch(/Mode +Personal/);
+    expect(enabled).toMatch(/Workers +10/);
+    expect(enabled).toMatch(/History +Off/);
+    expect(enabled).toContain("/hooks");
+    expect(enabled).toContain("Start a new chat");
+    expect(enabled).toContain("Sol Low");
+    expect(enabled).toContain("Which command runs the tests?");
+    expect(enabled).toContain("subagent panel");
+    expect(enabled).toContain("codex-router doctor");
+    expect(enabled).not.toContain("test-sent");
     expect(status(root)).toMatchObject({ mode: "personal" });
     expect(existsSync(join(root, ".codex/router-install.json"))).toBe(true);
-    const again = await terminalSetup({ root }, "\r", "\r");
+    await main(["history", "on", root]);
+    const before = snapshot(root);
+    const again = Bun.stripANSI(await terminalSetup({ root }, "\r", "\r"));
     expect(again).not.toContain("enable routing in this project");
+    expect(again).toMatch(/Routing +Already installed/);
+    expect(again).toMatch(/Mode +Personal/);
+    expect(again).toMatch(/History +On/);
+    expect(again).toContain("/hooks");
+    expect(again).not.toContain("test-sent");
+    expect(snapshot(root)).toEqual(before);
     remove(root);
-    await terminalSetup({ root }, "\r", "\r", "t\r");
+    const team = Bun.stripANSI(await terminalSetup({ root }, "\r", "\r", "t\r"));
+    expect(team).toMatch(/Mode +Team · Review changes in Git/);
+    expect(team).toMatch(/History +Off/);
     expect(status(root)).toMatchObject({ mode: "team" });
     expect(readFileSync(join(root, "AGENTS.md"), "utf8")).toContain("codex-router:start");
     remove(root);
+  });
+  test("setup reports the environment override and keeps notes and keys out of its result", async () => {
+    const root = fixture();
+    const { settingsPath } = install(root, "team");
+    writeFileSync(settingsPath, '{"context":"synthetic-private","followUps":true}');
+    const output = Bun.stripANSI(await terminalSetup({ root, environmentKey: true }, "\r"));
+    expect(output).toMatch(/API key +DECISIONS_API_KEY/);
+    expect(output).toContain("Make sure Codex can read DECISIONS_API_KEY");
+    expect(output).toMatch(/Follow-ups +On/);
+    expect(output).not.toContain("write-ok");
+    expect(output).not.toContain("test-sent");
+    const json = await terminalSetup({ root, environmentKey: true, json: true }, "\r");
+    const parsed = JSON.parse(json.slice(json.indexOf("{"), json.lastIndexOf("}") + 1));
+    expect(parsed).toMatchObject({
+      setup: { source: "DECISIONS_API_KEY", verified: false, saved: false },
+      routing: "existing",
+      project: { installed: true, mode: "team", followUps: true },
+    });
+  });
+  test("setup flags damaged installations and orphaned files without offering to reinstall", async () => {
+    const root = fixture();
+    install(root);
+    for (const path of [hookName, manifestName]) {
+      rmSync(join(root, path));
+      const before = snapshot(root);
+      const output = await terminalSetup({ root });
+      expect(output).toContain("codex-router doctor");
+      expect(output).not.toContain("Saved API key");
+      expect(output).not.toContain("Test your key");
+      expect(output).not.toContain("Setup complete");
+      expect(output).not.toContain("enable routing in this project");
+      expect(output).not.toContain("test-sent");
+      expect(snapshot(root)).toEqual(before);
+    }
+  });
+  test("setup rejects checkout replacement while the routing menu is open", async () => {
+    const root = fixture();
+    const other = fixture();
+    const output = await terminalSetup({ root, environmentKey: true }, "\r", [
+      "› ",
+      () => {
+        renameSync(join(root, ".git"), join(root, "previous"));
+        renameSync(join(other, ".git"), join(root, ".git"));
+        return "p\r";
+      },
+    ]);
+    expect(output).toContain("project changed during setup");
+    expect(status(root).installed).toBe(false);
+    expect(existsSync(join(root, ".codex"))).toBe(false);
+  });
+  test("setup offers reuse, defaults or cancellation only after selecting a mode", async () => {
+    const root = fixture();
+    const { settingsPath } = install(root, "personal");
+    writeFileSync(settingsPath, '{"history":true,"context":"synthetic-private"}');
+    remove(root);
+    const cancel = await terminalSetup({ root }, "\r", "\r", "p\r", up + "\r");
+    expect(cancel).toContain("Previous settings found");
+    expect(cancel).toContain("Personal · History on · Follow-ups off");
+    expect(cancel).toContain("applicable project notes");
+    expect(cancel).toContain("Reuse existing settings");
+    expect(cancel).toContain("Start with default settings");
+    expect(cancel).toContain("Routing remains disabled");
+    expect(cancel).not.toContain("test-sent");
+    expect(status(root).installed).toBe(false);
+    expect(snapshot(root)).toEqual([]);
+    await terminalSetup({ root }, "\r", "\r", "p\r", "\r");
+    expect(status(root)).toMatchObject({ mode: "personal", history: true });
+    remove(root);
+    await terminalSetup({ root }, "\r", "\r", "p\r", down + "\r");
+    expect(status(root)).toMatchObject({ mode: "personal", history: false });
   });
   test("masks the key and restores normal terminal mode after replacement", async () => {
     const output = await terminalSetup({}, "no\r", "synthetic-input\r", "\r");
@@ -3275,6 +4370,182 @@ describe("global CLI installation", () => {
   });
 });
 
+describe("CLI updates", () => {
+  const releases = "https://github.com/zpresende/codex-router/releases";
+  const newer = "99.10.0";
+  function release(arch: "arm64" | "x64" = "arm64") {
+    const home = realpathSync(fixture());
+    const bin = join(home, ".local/bin");
+    const executable = join(bin, "codex-router");
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(executable, "original CLI", { mode: 0o700 });
+    const asset = "codex-router-darwin-" + arch + ".gz";
+    const calls: string[] = [];
+    const files = {
+      tag: releases + "/tag/v" + newer,
+      archive: Buffer.from(
+        Bun.gzipSync(Buffer.from(`#!/bin/sh\n[ "$1" = --version ] || exit 1\necho ${newer}\n`)),
+      ),
+      checksum: undefined as string | undefined,
+    };
+    const get = (url: string) => {
+      calls.push(url);
+      if (url === releases + "/latest") return Buffer.from(files.tag);
+      const base = releases + "/download/v" + newer + "/";
+      if (url === base + "SHA256SUMS") {
+        const digest = new Bun.CryptoHasher("sha256").update(files.archive).digest("hex");
+        return Buffer.from(files.checksum ?? `${digest}  ${asset}\n`);
+      }
+      if (url === base + asset) return files.archive;
+      throw Error("Unexpected URL");
+    };
+    return { options: { home, executable, arch, get }, calls, files, asset, bin };
+  }
+
+  test("check is read-only and old or identical releases never replace the CLI", () => {
+    const { options, files, calls, bin } = release();
+    expect(update({ ...options, check: true })).toMatchObject({
+      current: version,
+      latest: newer,
+      updated: false,
+      updateAvailable: true,
+    });
+    for (const tag of [version, "0.0.1"]) {
+      files.tag = releases + "/tag/v" + tag;
+      expect(update(options)).toMatchObject({
+        current: version,
+        latest: tag,
+        updated: false,
+        updateAvailable: false,
+      });
+    }
+    expect(calls).toEqual(Array(3).fill(releases + "/latest"));
+    expect(readFileSync(options.executable, "utf8")).toBe("original CLI");
+    expect(readdirSync(bin)).toEqual(["codex-router"]);
+  });
+  test("pins both downloads, checks the staged CLI and preserves project files and permissions", () => {
+    for (const arch of ["arm64", "x64"] as const) {
+      const { options, calls, asset, bin } = release(arch);
+      chmodSync(options.executable, 0o750);
+      const config = join(options.home, ".zshrc");
+      writeFileSync(config, "# keep");
+      const { settingsPath } = install(options.home, "personal");
+      writeFileSync(settingsPath, '{"history":true}');
+      const before = snapshot(options.home).filter(
+        ([path]) => !path?.endsWith("/bin/codex-router"),
+      );
+      expect(update(options)).toMatchObject({
+        previous: version,
+        current: newer,
+        updated: true,
+        updateAvailable: false,
+        linked: false,
+      });
+      expect(calls).toEqual([
+        releases + "/latest",
+        releases + "/download/v" + newer + "/SHA256SUMS",
+        releases + "/download/v" + newer + "/" + asset,
+      ]);
+      expect(Bun.spawnSync([options.executable, "--version"]).stdout.toString().trim()).toBe(newer);
+      expect(statSync(options.executable).mode & 0o777).toBe(0o750);
+      expect(readdirSync(bin)).toEqual(["codex-router"]);
+      expect(
+        snapshot(options.home).filter(([path]) => !path?.endsWith("/bin/codex-router")),
+      ).toEqual(before);
+      expect(status(options.home)).toMatchObject({ installed: true, history: true });
+    }
+  });
+  test("switching a source link requires opt-in and never replaces the source executable", () => {
+    const { options, calls } = release();
+    const source = join(options.home, "dist/codex-router");
+    mkdirSync(dirname(source));
+    writeFileSync(source, "source build", { mode: 0o700 });
+    rmSync(options.executable);
+    symlinkSync(source, options.executable);
+    const linked = { ...options, executable: source };
+    expect(update({ ...linked, check: true })).toMatchObject({
+      linked: true,
+      updateAvailable: true,
+    });
+    expect(() => update(linked)).toThrow("--use-binary");
+    expect(calls).toHaveLength(2);
+    expect(readlinkSync(options.executable)).toBe(source);
+    expect(update({ ...linked, useBinary: true })).toMatchObject({
+      updated: true,
+      linked: false,
+      switchedToBinary: true,
+    });
+    expect(readFileSync(source, "utf8")).toBe("source build");
+    expect(realpathSync(options.executable)).toBe(options.executable);
+  });
+  test("refuses conflicting executables, redirected directories and concurrent changes", () => {
+    const { options, calls, bin } = release();
+    const other = join(options.home, "other");
+    writeFileSync(other, "unrelated");
+    expect(() => update({ ...options, executable: other })).toThrow("conflicting");
+    expect(calls).toHaveLength(0);
+    expect(() =>
+      update({
+        ...options,
+        get: (url) => {
+          if (url.endsWith(".gz")) writeFileSync(options.executable, "concurrent change");
+          return options.get(url);
+        },
+      }),
+    ).toThrow("changed");
+    expect(readFileSync(options.executable, "utf8")).toBe("concurrent change");
+    rmSync(bin, { recursive: true });
+    symlinkSync(options.home, bin);
+    expect(() => update(options)).toThrow("symbolic links");
+    expect(calls).toHaveLength(3);
+  });
+  test("download, malformed release, checksum, corrupt gzip and version failures leave the original intact", () => {
+    const { options, files, asset, bin } = release();
+    const tag = files.tag;
+    for (const bad of [
+      tag + "-rc.1",
+      tag + "/else",
+      tag.replace("github.com", "example.org"),
+      releases + "/tag/v01.2.3",
+    ]) {
+      files.tag = bad;
+      expect(() => update(options)).toThrow("stable");
+    }
+    files.tag = tag;
+    expect(() =>
+      update({
+        ...options,
+        get: (url) => {
+          if (url.endsWith(".gz")) throw new RouterError("Download failed");
+          return options.get(url);
+        },
+      }),
+    ).toThrow("Download failed");
+    const line = "0".repeat(64) + "  " + asset + "\n";
+    for (const checksum of ["", line + line, line.replace(asset, "install.sh"), line]) {
+      files.checksum = checksum;
+      expect(() => update(options)).toThrow(/checksum/i);
+    }
+    files.checksum = undefined;
+    files.archive = Buffer.from("broken");
+    expect(() => update(options)).toThrow("unpack");
+    files.archive = Buffer.from(Bun.gzipSync(Buffer.from("#!/bin/sh\necho 0.1.0\n")));
+    expect(() => update(options)).toThrow("version check");
+    expect(readFileSync(options.executable, "utf8")).toBe("original CLI");
+    expect(readdirSync(bin)).toEqual(["codex-router"]);
+  });
+  test("rejects unsafe or ambiguous arguments before contacting GitHub", async () => {
+    for (const flags of [
+      ["--check", "--use-binary"],
+      ["--json", "--json"],
+      ["--check", "--check"],
+      ["--force"],
+      ["/tmp"],
+    ])
+      await expect(main(["update", ...flags])).rejects.toThrow("Usage");
+  });
+});
+
 describe("precompiled macOS installer", () => {
   function release(output = version) {
     const home = realpathSync(fixture());
@@ -3292,6 +4563,8 @@ describe("precompiled macOS installer", () => {
     writeFileSync(archive, arm);
     writeFileSync(join(home, "codex-router-darwin-x64.gz"), intel);
     const script = readFileSync(join(import.meta.dir, "../scripts/install-macos.sh"), "utf8")
+      // Substitute a tiny known old executable for the published arm64 binary.
+      .replace(/d74ce774cf05[0-9a-f]{52}/, checksum(Buffer.from("legacy release")))
       .replaceAll("@VERSION@", version)
       .replaceAll("@ARM64@", checksum(arm))
       .replaceAll("@X64@", checksum(intel));
@@ -3308,11 +4581,11 @@ describe("precompiled macOS installer", () => {
         cp "$HOME/$(basename "$argv[-1]")" "$argv[-2]"
       }
     `;
-    const run = (options: Record<string, string> = {}, local = false) =>
+    const run = (options: Record<string, string> = {}, local = false, ...args: string[]) =>
       Bun.spawnSync(
         local
           ? ["/bin/zsh", "-f", "install.sh", "--local"]
-          : ["/bin/zsh", "-f", "-c", stubs + script],
+          : ["/bin/zsh", "-f", "-c", stubs + script, "installer", ...args],
         {
           cwd: home,
           env: {
@@ -3331,6 +4604,31 @@ describe("precompiled macOS installer", () => {
       );
     return { home, bin, executable, shellConfig, archive, run };
   }
+
+  test("the one-time upgrade replaces only a known standalone release", () => {
+    const { home, bin, executable, run } = release();
+    const upgrade = () => run({}, false, "--upgrade-1.1.0");
+    mkdirSync(bin, { recursive: true });
+    const unrelated = join(home, "unrelated");
+    writeFileSync(unrelated, '#!/bin/sh\ntouch "$HOME/unexpected"\n', { mode: 0o700 });
+    symlinkSync(unrelated, executable);
+    expect(upgrade().exitCode).toBe(1);
+    expect(readlinkSync(executable)).toBe(unrelated);
+    rmSync(executable);
+    writeFileSync(executable, readFileSync(unrelated), { mode: 0o700 });
+    expect(upgrade().exitCode).toBe(1);
+    expect(existsSync(join(home, "unexpected"))).toBe(false);
+    expect(existsSync(join(home, "request"))).toBe(false);
+    expect(readFileSync(executable)).toEqual(readFileSync(unrelated));
+    writeFileSync(executable, "legacy release");
+    chmodSync(executable, 0o750);
+    expect(run({ DOWNLOAD: "failed" }, false, "--upgrade-1.1.0").exitCode).toBe(1);
+    expect(readFileSync(executable, "utf8")).toBe("legacy release");
+    expect(upgrade().exitCode).toBe(0);
+    expect(statSync(executable).mode & 0o777).toBe(0o750);
+    expect(readFileSync(executable, "utf8")).toContain(version);
+    expect(readdirSync(bin)).toEqual(["codex-router"]);
+  });
 
   test("selects the native release, including Apple Silicon under Rosetta", () => {
     for (const [CPU, TRANSLATED, arch] of [

@@ -8,6 +8,19 @@ fail() {
   exit 1
 }
 
+# The first standalone release predates the update command. Only accept its
+# published, unpacked binaries. Never execute an unknown command to identify it.
+check_legacy() {
+  local dest="$1" digest
+  [[ -f "$dest" && -O "$dest" && -x "$dest" && ! -L "$dest" && "$(stat -f %l "$dest")" == 1 ]] ||
+    fail "Expected the standalone Codex Router 1.1.0 executable."
+  digest=$(shasum -a 256 < "$dest")
+  case "${digest%% *}" in
+    d74ce774cf05a70cd05b98fef5c010ab2705cc90f39b3922ba3179162010eded|4dc7c8180b0c36aad0ffe2926d7ad4295d4cc0067a7e1c03b1af2180cf97f81d) ;;
+    *) fail "This is not the standalone 1.1.0 release. Try codex-router update." ;;
+  esac
+}
+
 install_router() {
   local version='@VERSION@' arm='@ARM64@' intel='@X64@'
   local source_dir="$1" mode="$2" arch expected asset digest
@@ -18,7 +31,8 @@ install_router() {
   # Ignore package managers and project-local programs when downloading and verifying.
   export PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
-  [[ "$mode" == "" || "$mode" == --local ]] || fail "Usage: zsh -f install.sh [--local]"
+  [[ "$mode" == "" || "$mode" == --local || "$mode" == --upgrade-1.1.0 ]] ||
+    fail "Usage: zsh -f install.sh [--local | --upgrade-1.1.0]"
   [[ "$version" =~ '^[0-9]+\.[0-9]+\.[0-9]+$' ]] || fail "Run bun run package:macos first. Use the generated install.sh."
   [[ "$(uname -s)" == Darwin ]] || fail "This installer requires macOS."
   case "$(uname -m)" in
@@ -36,8 +50,13 @@ install_router() {
   for dir in "$HOME/.local" "$bin"; do
     [[ ! -L "$dir" && ( ! -e "$dir" || -d "$dir" ) ]] || fail "Expected a directory at $dir. Check for symbolic links."
   done
-  [[ ! -e "$dest" && ! -L "$dest" ]] || fail "Already in use: $dest. Check your existing installation first."
-  [[ -z "$existing" ]] || fail "Another codex-router is on PATH at $existing. Resolve the conflict first."
+  if [[ "$mode" == --upgrade-1.1.0 ]]; then
+    check_legacy "$dest"
+    [[ -z "$existing" || "$existing" == "$dest" ]] || fail "Another codex-router is on PATH at $existing."
+  else
+    [[ ! -e "$dest" && ! -L "$dest" ]] || fail "Already in use: $dest. Check your existing installation first."
+    [[ -z "$existing" ]] || fail "Another codex-router is on PATH at $existing. Resolve the conflict first."
+  fi
 
   mkdir -p "$bin"
   local stage
@@ -61,6 +80,13 @@ install_router() {
   local actual
   actual=$("$stage/codex-router" --version) && [[ "$actual" == "$version" ]] ||
     fail "The CLI failed its version check."
+  if [[ "$mode" == --upgrade-1.1.0 ]]; then
+    check_legacy "$dest"
+    chmod "$(stat -f %Lp "$dest")" "$stage/codex-router"
+    /bin/mv -f "$stage/codex-router" "$dest"
+    print -r -- "Updated Codex Router from 1.1.0 to $version. For future releases, run codex-router update."
+    return
+  fi
   # link(2) publishes the verified file without replacing a concurrent install.
   /bin/link "$stage/codex-router" "$dest" || fail "Could not install at $dest."
 
@@ -74,5 +100,5 @@ install_router() {
   fi
 }
 
-(( $# <= 1 )) || fail "Usage: zsh -f install.sh [--local]"
+(( $# <= 1 )) || fail "Usage: zsh -f install.sh [--local | --upgrade-1.1.0]"
 install_router "${0:A:h}" "${1-}"

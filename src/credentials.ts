@@ -2,9 +2,16 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { configSchema, decide, estimatedStandardUsd, RouterError, type Send } from "./decision";
-import { hash, manifest } from "./installation";
-import { ask, terminal } from "./terminal";
-import { install, projectRoot, findProjectRoot } from "./project";
+import { hash } from "./installation";
+import { ask, chooseSettings, terminal } from "./terminal";
+import {
+  checkoutIdentity,
+  interactiveInstall,
+  projectPaths,
+  projectRoot,
+  findProjectRoot,
+  status,
+} from "./project";
 
 const service = "Codex Decisions";
 const shared = "router";
@@ -323,7 +330,7 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
   if (!process.stdin.isTTY || !process.stderr.isTTY)
     throw new RouterError("Run codex-router setup in an interactive terminal.");
   const { root, sharedOnly, env } = options;
-  const { header, muted, success, next, accent, paragraph } = terminal(process.stderr);
+  const { header, muted, success, accent, paragraph } = terminal(process.stderr);
   const write = (line: string) => process.stderr.write(line + "\n");
   write(header("Setup"));
   if (root) write("  Project  " + accent(JSON.stringify(root)));
@@ -337,19 +344,18 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
   }
   write(muted(paragraph("Use ↑/↓ or type a shortcut. Return confirms. Ctrl+C cancels.")));
 
+  // Detect incomplete installs before any Keychain access or optional test.
+  // Check again after the user has finished choosing the key.
+  if (root) checkRouting(root);
+  const identity = root && checkoutIdentity(projectPaths(root));
+  function checkCheckout() {
+    if (root && checkoutIdentity(projectPaths(root)) !== identity)
+      throw new RouterError("The project changed during setup. Run setup again.");
+  }
   const result = await configure({ ...options, ask });
-  write("");
+  // Key changes have already taken effect, even if the user cancels routing.
+  if (result.saved || result.verification) write("");
   if (result.saved) write(success("API key saved in macOS Keychain."));
-  if (result.source === "DECISIONS_API_KEY") write(success("Using DECISIONS_API_KEY."));
-  else if (root)
-    write(
-      success(
-        result.source === "project"
-          ? "This project will use its own API key."
-          : "This project will use the default API key.",
-      ),
-    );
-  else if (!result.saved) write(success("Your default API key is unchanged."));
   if (result.verification) {
     const { latencyMs, inputTokens } = result.verification;
     write(
@@ -365,21 +371,14 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
         ),
       );
     write(paragraph("Review actual API usage at https://platform.openai.com/usage"));
-  } else write(muted("     Verification skipped."));
-  if (!root) {
-    write(
-      "\n" +
-        next("To enable routing, run " + accent("codex-router setup") + " in a Git project.") +
-        "\n",
-    );
-    return;
   }
-  if (
-    existsSync(join(root, manifest)) ||
-    process.execPath === join(root, "dist/codex-router") ||
-    import.meta.dir === join(root, "src")
-  )
-    return;
+  if (!root) return { setup: result, routing: "unchanged" as const };
+  checkCheckout();
+  const current = checkRouting(root);
+  if (current.installed) return { setup: result, routing: "existing" as const, project: current };
+  if (process.execPath === join(root, "dist/codex-router") || import.meta.dir === join(root, "src"))
+    return { setup: result, root, routing: "source" as const };
+
   const answer = await ask(
     "Personal keeps routing files out of Git and leaves AGENTS.md unchanged.\n" +
       "Team adds instructions to AGENTS.md and creates files you can commit.\n" +
@@ -392,9 +391,38 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
       [["t", "team"], "Team · Review changes for Git"],
     ],
   );
-  if (answer === "p") return install(root, "personal");
-  if (answer === "t") return install(root, "team");
-  write("  Routing remains disabled.\n");
+  if (answer !== "p" && answer !== "t") return { setup: result, root, routing: "off" as const };
+  checkCheckout();
+  const installation = await interactiveInstall(
+    root,
+    answer === "p" ? "personal" : "team",
+    chooseSettings,
+  );
+  if (!installation) return { setup: result, root, routing: "cancelled" as const };
+  const installed = checkRouting(root);
+  if (
+    !installed.installed ||
+    installed.mode !== installation.mode ||
+    installed.root !== installation.root
+  )
+    throw new RouterError(
+      "Installation changed during setup. Run codex-router doctor in the project.",
+    );
+  return {
+    setup: result,
+    routing: "installed" as const,
+    project: { ...installation, ...installed },
+  };
+}
+
+// Check the local installation without another credential lookup or API request.
+function checkRouting(root: string) {
+  try {
+    return status(root);
+  } catch (error) {
+    const reason = error instanceof RouterError ? error.message : "Could not check the project.";
+    throw new RouterError(`${reason} Run codex-router doctor in the project.`);
+  }
 }
 
 export function runSetup(target?: string) {

@@ -6,6 +6,7 @@ import { createInterface } from "node:readline";
 import { z } from "zod";
 import { version } from "../package.json";
 import { worker } from "../src/decision";
+import { codingRequest, grade, writeCodingProject, type CodingTask } from "./coding";
 import { workerFile } from "../src/installation";
 
 export const probeRows = [
@@ -143,7 +144,7 @@ const usage = z.object({
   outputTokens: z.int().positive(),
   reasoningOutputTokens: z.int().nonnegative(),
 });
-const message = z.object({
+export const message = z.object({
   id: z.union([z.int(), z.string()]).optional(),
   method: z.string().optional(),
   params: z.record(z.string(), z.unknown()).optional(),
@@ -159,16 +160,84 @@ const started = z.object({
   sandbox: z.object({ type: z.literal("readOnly"), networkAccess: z.literal(false) }),
 });
 
+type SendRpc = (method: string, params: object, id?: number) => void;
+export type TrialObserver = {
+  routed: boolean;
+  onItem: (item: Record<string, unknown>, sender: string) => void;
+  pending: () => boolean;
+  onComplete: (thread: string, turn: string) => void;
+};
+
+// Do not expose app-server payloads or thread IDs in benchmark diagnostics.
+export class CompletionError extends Error {
+  constructor(reason: "timeout" | "closed" | "missing start" | "interrupted" | "conflict") {
+    super(`Worker completion could not be verified (${reason}).`);
+  }
+}
+
+// A read can hang even if no more lines arrive. Use one absolute deadline after
+// coordinator completion, including when unrelated notifications keep arriving.
+async function* trialLines(lines: AsyncIterable<string>, deadline: () => number | undefined) {
+  const stream = lines[Symbol.asyncIterator]();
+  try {
+    for (;;) {
+      const end = deadline();
+      if (end === undefined) {
+        const next = await stream.next();
+        if (next.done) return;
+        yield next.value;
+        continue;
+      }
+      const remaining = end - performance.now();
+      if (remaining <= 0) throw new CompletionError("timeout");
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeout = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new CompletionError("timeout")), remaining);
+        });
+        const next = await Promise.race([stream.next(), timeout]);
+        if (performance.now() >= end) throw new CompletionError("timeout");
+        if (next.done) throw new CompletionError("closed");
+        yield next.value;
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  } finally {
+    // An async generator's return can queue behind a stalled next(). The server
+    // owner closes readline and terminates the child even if that read never ends.
+    void stream.return?.().catch(() => {});
+  }
+}
+
+function numericRequest(trial: Trial, includeFields: boolean) {
+  const spec = trials[trial];
+  const fields = Object.keys(spec.expected);
+  return {
+    text:
+      spec.task +
+      (includeFields ? " Required integer fields: " + fields.join(", ") + "." : "") +
+      " Use a read-only shell calculation to verify the result, run only in this project and return only the required JSON.",
+    outputSchema: {
+      type: "object",
+      properties: Object.fromEntries(fields.map((k) => [k, { type: "integer" }])),
+      required: fields,
+      additionalProperties: false,
+    },
+  };
+}
+
 // Keep protocol verification separate from subprocess and credential handling so
 // offline tests can replay synthetic events without starting a worker.
 export async function runTrial(
-  trial: Trial,
+  trial: Trial | { task: CodingTask; grader: string },
   profile: string,
   cwd: string,
   lines: AsyncIterable<string>,
-  send: (method: string, params: object, id?: number) => void,
+  send: SendRpc,
+  observer?: TrialObserver,
+  completionGraceMs = 2000,
 ) {
-  const spec = trials[trial];
   const role = worker(profile);
   const instructions = z
     .object({
@@ -190,7 +259,10 @@ export async function runTrial(
   let tokens: z.infer<typeof usage> | undefined;
   let start = 0,
     commands = 0;
-  for await (const line of lines) {
+  let ended: number | undefined;
+  for await (const line of trialLines(lines, () =>
+    ended === undefined ? undefined : ended + completionGraceMs,
+  )) {
     const m = message.parse(JSON.parse(line));
     if (m.error || (m.method && m.id !== undefined))
       throw Error("Unexpected RPC or approval request");
@@ -211,7 +283,7 @@ export async function runTrial(
           allowProviderModelFallback: false,
           model: role.model,
           config: { model_reasoning_effort: role.effort },
-          developerInstructions: instructions.developer_instructions,
+          developerInstructions: observer ? undefined : instructions.developer_instructions,
         },
         3,
       );
@@ -219,7 +291,10 @@ export async function runTrial(
       const session = started.parse(m.result);
       if (session.model !== role.model || session.reasoningEffort !== role.effort) throw Error();
       threadId = session.thread.id;
-      const fields = Object.keys(spec.expected);
+      const request =
+        typeof trial === "string"
+          ? numericRequest(trial, Boolean(observer))
+          : codingRequest(trial.task);
       start = performance.now();
       send(
         "turn/start",
@@ -227,41 +302,32 @@ export async function runTrial(
           threadId,
           model: role.model,
           effort: role.effort,
-          input: [
-            {
-              type: "text",
-              text:
-                spec.task +
-                " Use a read-only shell calculation to verify the result, run only in this project and return only the required JSON.",
-              text_elements: [],
-            },
-          ],
-          outputSchema: {
-            type: "object",
-            properties: Object.fromEntries(fields.map((k) => [k, { type: "integer" }])),
-            required: fields,
-            additionalProperties: false,
-          },
+          input: [{ type: "text", text: request.text, text_elements: [] }],
+          outputSchema: request.outputSchema,
         },
         4,
       );
     } else if (m.id === 4) {
       turnId = z.object({ turn: z.object({ id: z.string() }) }).parse(m.result).turn.id;
     } else if (m.method === "model/rerouted") throw Error();
-    else if (threadId && m.params?.threadId === threadId && turnId) {
+    else if (observer && m.method === "hook/completed") {
+      z.object({ status: z.literal("completed") }).parse(m.params?.run);
+    } else if (threadId && m.params?.threadId === threadId && turnId) {
+      if (ended !== undefined) {
+        if (m.method === "turn/completed") throw new CompletionError("conflict");
+        if (m.method !== "item/completed" || m.params.turnId !== turnId) continue;
+        // Freeze the answer, counters and timer. Only worker evidence can change.
+        observer?.onItem(z.record(z.string(), z.unknown()).parse(m.params.item), threadId);
+        if (!observer?.pending()) break;
+        continue;
+      }
       if (m.method === "turn/completed") {
         z.object({ id: z.literal(turnId), status: z.literal("completed") }).parse(m.params.turn);
-        if (!tokens || !commands) throw Error("Missing execution evidence");
-        return {
-          trial,
-          profile,
-          model: role.model,
-          effort: role.effort,
-          commands,
-          turnMs: Math.round(performance.now() - start),
-          ...tokens,
-          ...score(trial, answer),
-        };
+        if (!tokens || (!commands && !observer?.routed)) throw Error("Missing execution evidence");
+        ended = performance.now();
+        observer?.onComplete(threadId, turnId);
+        if (!observer?.pending()) break;
+        continue;
       }
       if (m.params.turnId !== turnId) continue;
       if (m.method === "thread/tokenUsage/updated") {
@@ -271,7 +337,12 @@ export async function runTrial(
       if (m.method === "item/completed") {
         const item = z.record(z.string(), z.unknown()).parse(m.params.item);
         if (item.type === "commandExecution" && item.exitCode === 0) commands++;
-        if (item.type === "collabAgentToolCall") throw Error();
+        if (
+          !observer?.routed &&
+          (item.type === "collabAgentToolCall" || item.type === "subAgentActivity")
+        )
+          throw Error();
+        observer?.onItem(item, threadId);
         if (
           item.type === "agentMessage" &&
           (item.phase === "final_answer" || item.phase === null)
@@ -285,10 +356,25 @@ export async function runTrial(
       }
     }
   }
-  throw Error();
+  if (ended === undefined || !tokens) throw Error("Missing execution evidence");
+  return {
+    trial: typeof trial === "string" ? trial : trial.task,
+    profile,
+    model: role.model,
+    effort: role.effort,
+    commands,
+    turnMs: Math.round(ended - start),
+    ...tokens,
+    ...(typeof trial === "string" ? score(trial, answer) : grade(trial.grader, trial.task, answer)),
+  };
 }
 
-async function measure(trial: Trial, profile: string) {
+export type Project = { dir: string; home: string; cwd: string };
+
+export async function inProject<T>(
+  trial: Trial | CodingTask,
+  run: (project: Project) => Promise<T>,
+) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), "router-outcome-")));
   const cwd = join(dir, "project"),
     home = join(dir, "codex");
@@ -300,48 +386,65 @@ async function measure(trial: Trial, profile: string) {
       join(home, "auth.json"),
     );
     if (Bun.spawnSync(["git", "init", "-q", cwd], { stderr: "pipe" }).exitCode !== 0) throw Error();
+    if (!isTrial(trial)) writeCodingProject(trial, cwd);
     if (trial === "tuning") writeFileSync(join(cwd, "trials.csv"), tuningData());
-    const proc = spawn(
-      "codex",
-      [
-        "app-server",
-        "--stdio",
-        "--disable",
-        "apps",
-        "--disable",
-        "hooks",
-        "--disable",
-        "multi_agent",
-        "-c",
-        'web_search="disabled"',
-      ],
-      {
-        cwd,
-        env: { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home },
-        stdio: ["pipe", "pipe", "ignore"],
-      },
-    );
-    const exited = new Promise<void>((resolve) => {
-      proc.once("error", () => resolve());
-      proc.once("exit", () => resolve());
-    });
-    const timer = setTimeout(() => proc.kill("SIGKILL"), 180000);
-    const lines = createInterface({ input: proc.stdout });
-    const send = (method: string, params: object, id?: number) =>
-      proc.stdin.write(JSON.stringify({ id, method, params }) + "\n");
-    proc.stdin.on("error", () => proc.kill());
-    try {
-      return await runTrial(trial, profile, cwd, lines, send);
-    } finally {
-      lines.close();
-      proc.stdin.end();
-      proc.kill();
-      await exited;
-      clearTimeout(timer);
-    }
+    return await run({ dir, home, cwd });
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+export async function withServer<T>(
+  { dir, home, cwd }: Project,
+  features: "direct" | "observed" | "routed",
+  run: (lines: AsyncIterableIterator<string>, send: SendRpc) => Promise<T>,
+) {
+  const proc = spawn(
+    "codex",
+    [
+      "app-server",
+      "--stdio",
+      "--disable",
+      "apps",
+      features === "direct" ? "--disable" : "--enable",
+      "hooks",
+      features === "routed" ? "--enable" : "--disable",
+      "multi_agent",
+      "-c",
+      'web_search="disabled"',
+    ],
+    {
+      cwd,
+      env: { PATH: process.env.PATH, HOME: dir, CODEX_HOME: home },
+      stdio: ["pipe", "pipe", "ignore"],
+    },
+  );
+  const exited = new Promise<void>((resolve) => {
+    proc.once("error", () => resolve());
+    proc.once("exit", () => resolve());
+  });
+  const timer = setTimeout(() => proc.kill("SIGKILL"), features === "routed" ? 360000 : 180000);
+  const lines = createInterface({ input: proc.stdout });
+  const send = (method: string, params: object, id?: number) =>
+    proc.stdin.write(JSON.stringify({ id, method, params }) + "\n");
+  proc.stdin.on("error", () => proc.kill());
+  try {
+    return await run(lines[Symbol.asyncIterator](), send);
+  } finally {
+    lines.close();
+    proc.stdin.end();
+    proc.kill();
+    await exited;
+    clearTimeout(timer);
+  }
+}
+
+async function measure(trial: Trial, profile: string) {
+  return inProject(trial, (project) =>
+    withServer(project, "direct", (lines, send) =>
+      runTrial(trial, profile, project.cwd, lines, send),
+    ),
+  );
 }
 
 if (import.meta.main) {

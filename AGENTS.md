@@ -16,6 +16,12 @@ subscription usage.
 - `src/doctor.ts` runs read-only local diagnostics. Reuse the installation checks and
   credential selection order. Skip credential lookup on local failures. Report only the
   key source. Never open databases, run workers or send requests during diagnosis.
+- Load `src/update.ts` only for explicit updates. Pin the native archive and SHA256SUMS
+  to the same stable GitHub tag. Verify the checksum and staged version before atomic
+  replacement. Never downgrade or follow a source link for writing. Switching a link to
+  a release requires `--use-binary`. Keep `--check` read-only and use mocked downloads
+  and temporary homes in tests. The installer only upgrades known 1.1.0 binaries with
+  the explicit `--upgrade-1.1.0` option.
 - `src/terminal.ts` formats interactive output. Respect `NO_COLOR`, keep hook responses and
   piped command results machine-readable, and mask API keys with at most eight dots. Show
   only recognized shortcut prefixes and fixed labels in menus. Support up and down arrows
@@ -25,6 +31,8 @@ subscription usage.
   inaccessible credentials. Verify before saving only when the user confirms credits and
   authorizes one synthetic check. Recheck the active account and checkout after verification,
   including when keeping a saved key. Ask separately before enabling project routing.
+  Check existing installations before credential access. Use local status for the final
+  setup summary. Distinguish key verification, installation and manual hook approval.
 - `src/decision.ts` uses native fetch and GPT-6 Luna via Decisions. Validate named answers against
   the offered Sol/Astra and effort choices. Never silently substitute a profile.
 - `src/installation.ts` defines the generated files and manifest schema. During development,
@@ -35,19 +43,32 @@ subscription usage.
   Verify Git visibility on install and status, keeping index checks off the submission path.
   Never stage files, hide unrelated changes or modify shared Git settings. Store Personal
   settings in `codex-router-settings.json` in the worktree-specific Git directory. Team
-  settings use `.codex/router.json`. Stage temporary settings writes in Git metadata and
-  preserve edited settings on removal. Key scope and installation mode are independent.
-- `src/project.ts` manages preflight, installation, status and removal. The target coordinator
-  (Sol Low by default) delegates the full task, passes context and checks evidence. Workers
-  execute directly. Allow one stronger attempt for complexity only. Never retry a refusal or
-  missing permission or information.
+  settings use `.codex/router.json`. Stage temporary settings writes in Git metadata.
+  If a separate Git directory is stageable, only Team history opt-out may use a private
+  external temporary directory on the same filesystem. Preserve edited and reused settings
+  on removal. Key scope and installation mode are independent.
+- `src/project.ts` manages preflight, installation, status and removal. Require an explicit
+  choice before reusing or resetting valid settings for the selected mode. Recheck the
+  filesystem identities of the checkout, .git entry and Git directory, plus the saved
+  settings after prompting. Back up settings in worktree Git metadata before
+  resetting them and roll back failed installs. Keep notes out of menus, results and manifests.
+  The target coordinator (Sol Low by default) delegates the full task, passes context and
+  checks evidence. Workers execute directly. Allow one stronger attempt for complexity only.
+  Never retry a refusal or missing permission or information.
 - `src/history.ts` stores opt-in routing metrics in Bun SQLite under Git metadata. Reuse
   the checkout and metadata paths from one Git lookup per submission. Keep evaluation
   timings numeric and separate from normal hook output and stored history.
-  Keep stats read-only. Distinguish submissions, manual routes and retries. Estimate
+  Reject stageable Git metadata before opening either database, including for stats,
+  follow-ups and worker observations. Keep stats read-only. Distinguish submissions,
+  manual routes and retries. Estimate
   Decisions cost only for reported input tokens and show coverage. History toggles edit
   only the active history setting and preserve existing records. Recheck the preference
   after Decisions responds. Warn on history failures without discarding a validated route.
+- `src/execution.ts` observes completed child sampling requests only when history and
+  the optional asynchronous PostModelRequest hook are enabled. Keep the default hook
+  unchanged. Toggle the hook and its manifest digest together. Store only a scoped
+  turn hash, role, model category and timestamp. Never join child turns to selections
+  by proximity or claim actual effort or task success from a model request.
 - `src/followups.ts` keeps opt-in, short-lived profile hints separate from metrics. Match the
   same chat and effective project notes. Let Decisions judge continuity in the same request
   using only the previous model and effort as a hint. Avoid language-specific phrase lists.
@@ -90,6 +111,20 @@ only. Verify actual model, effort and execution separately when testing integrat
   Cross-check calibration keys offline in `tests/outcome-keys.ts`. For diagnosis and schedules,
   run each profile twice, reversing the order on the second pass.
   Verify the active profile and turn evidence. Retain scores, timing and usage only.
+- `tests/benchmark.ts --offline` replays the subscription pilot. Its `--workers` mode
+  requires explicit authorization for four real ChatGPT turns. The separate
+  `--workers coding` suite needs authorization for 12 turns. Check frozen cases
+  with `--offline coding` first. Keep solutions and cases outside trial projects.
+  Grade returned functions in the disposable JavaScriptCore helper only. Deep-freeze
+  inputs and compare native values and own properties before any JSON conversion. Never
+  evaluate them in Bun or retain source. Keep the route fixed,
+  Decisions offline and diagnostic hooks in disposable homes. Include coordinator and
+  retry usage, check the resolved profiles and suppress savings if any answer fails.
+  Accept completion only for a verified child in the same coordinator turn, from
+  its lifecycle event or an explicit completed child status in a coordinator wait.
+  Freeze timing and results at coordinator completion. Bound any additional wait
+  for delayed evidence and reject missing evidence without starting another turn.
+  Label Standard rate estimates separately from actual quota and billing.
 - Run `bun run check` for type checking, Oxlint, Oxfmt check-only and offline tests. Verify
   packaging changes with `bun run build` for the standalone executable. Review changes to
   `scripts/` carefully. The source installer creates a checkout in `~/.local/share/codex-router`

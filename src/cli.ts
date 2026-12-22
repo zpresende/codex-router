@@ -14,6 +14,8 @@ import {
   checkWorker,
   routingConfig,
   install,
+  interactiveInstall,
+  type SettingsAction,
   preflight,
   projectPaths,
   type ProjectPaths,
@@ -21,13 +23,14 @@ import {
   installationInfo,
   remove,
   setHistory,
+  setExecution,
   status,
 } from "./project";
 import { coordinator, routerCommand, type InstallMode } from "./installation";
 import { record, stats } from "./history";
 import { openFollowUps } from "./followups";
 import { credential, runSetup, saveKey } from "./credentials";
-import { formatResult, help, terminal } from "./terminal";
+import { chooseSettings, formatResult, help, terminal } from "./terminal";
 
 const inputSchema = z.object({
   hook_event_name: z.string(),
@@ -174,6 +177,34 @@ export async function main(args: string[]) {
     if (times) console.error(JSON.stringify(times));
     return;
   }
+  if (action === "observe") {
+    if (args.length !== 1) throw new RouterError("Unexpected arguments.");
+    const { observe } = await import("./execution");
+    observe(await stdin());
+    return;
+  }
+  if (action === "update") {
+    const flags = new Set(args.slice(1));
+    if (
+      flags.size !== args.length - 1 ||
+      [...flags].some((flag) => !["--check", "--use-binary", "--json"].includes(flag)) ||
+      (flags.has("--check") && flags.has("--use-binary"))
+    )
+      throw new RouterError("Usage: codex-router update [--check | --use-binary] [--json]");
+    const { update } = await import("./update");
+    if (process.stderr.isTTY && !flags.has("--json"))
+      console.error(
+        terminal(process.stderr).next("Checking GitHub for the latest Codex Router release…"),
+      );
+    try {
+      return update({ check: flags.has("--check"), useBinary: flags.has("--use-binary") });
+    } catch (error) {
+      if (error instanceof RouterError) throw error;
+      throw new RouterError(
+        "Could not update Codex Router. Check ~/.local/bin/codex-router, permissions and available space.",
+      );
+    }
+  }
   if (action === "doctor" || action === "stats") {
     let target: string | undefined;
     let json = false;
@@ -202,21 +233,31 @@ export async function main(args: string[]) {
   }
   if (action === "init") {
     let mode: InstallMode | undefined;
+    let settingsAction: SettingsAction | undefined;
     let target: string | undefined;
     let dryRun = false;
     for (const arg of args.slice(1)) {
       if (arg === "--dry-run" && !dryRun) dryRun = true;
       else if (arg === "--personal" && !mode) mode = "personal";
       else if (arg === "--team" && !mode) mode = "team";
+      else if (arg === "--reuse-settings" && !settingsAction) settingsAction = "reuse";
+      else if (arg === "--reset-settings" && !settingsAction) settingsAction = "reset";
       else if (arg && !arg.startsWith("-") && !target) target = arg;
       else
-        throw new RouterError("Usage: codex-router init [--personal | --team] [--dry-run] [path]");
+        throw new RouterError(
+          "Usage: codex-router init [--personal | --team] [--reuse-settings | --reset-settings] [--dry-run] [path]",
+        );
     }
-    return (dryRun ? preflight : install)(target ?? process.cwd(), mode);
+    const path = target ?? process.cwd();
+    if (dryRun) return preflight(path, mode, settingsAction);
+    if (!settingsAction && process.stdin.isTTY && process.stderr.isTTY)
+      return interactiveInstall(path, mode ?? "team", chooseSettings);
+    return install(path, mode, settingsAction);
   }
-  if (action === "history") {
+  if (action === "history" || action === "execution") {
     if ((a !== "on" && a !== "off") || args.length > 3 || b?.startsWith("-") || b === "")
-      throw new RouterError("Usage: codex-router history on|off [path]");
+      throw new RouterError(`Usage: codex-router ${action} on|off [path]`);
+    if (action === "execution") return setExecution(b ?? process.cwd(), a === "on");
     return setHistory(b ?? process.cwd(), a === "on");
   }
   if (

@@ -46,22 +46,32 @@ Report the result, evidence, tests and remaining issues. Report any blocker hone
 
 // Resolve the per-user shortcut in the invoking shell, even with a minimal PATH.
 export const routerCommand = '"$HOME/.local/bin/codex-router"';
-export const hookFile = json({
+const submission = {
+  UserPromptSubmit: [
+    {
+      hooks: [
+        {
+          type: "command",
+          command: routerCommand + " hook",
+          timeout: 25,
+          statusMessage: "Selecting Codex worker",
+        },
+      ],
+    },
+  ],
+};
+export const hookFile = json({ hooks: submission });
+export const executionHookFile = json({
   hooks: {
-    UserPromptSubmit: [
+    ...submission,
+    PostModelRequest: [
       {
-        hooks: [
-          {
-            type: "command",
-            command: routerCommand + " hook",
-            timeout: 25,
-            statusMessage: "Selecting Codex worker",
-          },
-        ],
+        hooks: [{ type: "command", command: routerCommand + " observe", async: true, timeout: 5 }],
       },
     ],
   },
 });
+export const executionDigest = hash(executionHookFile);
 
 export function managedFiles(createConfig: boolean, mode: InstallMode) {
   const files = new Map<string, string>();
@@ -83,7 +93,7 @@ const manifestSchema = z.lazy(() => {
   const files = z.strictObject({
     ...Object.fromEntries(workers.map((w) => [roleFile(w.name), z.literal(hash(workerFile(w)))])),
     [config]: z.literal(hash(setup)).optional(),
-    [hooks]: z.literal(hash(hookFile)),
+    [hooks]: z.literal([hash(hookFile), executionDigest]),
   });
   const defaults = z.literal(hash(json(configSchema.parse({}))));
   return z.union([
@@ -91,11 +101,13 @@ const manifestSchema = z.lazy(() => {
       version: z.literal(1),
       mode: z.literal("team").default("team"),
       createdAgentsFile: z.boolean(),
+      reusedSettings: z.literal(true).optional(),
       files: files.extend({ [settings]: defaults }),
     }),
     z.strictObject({
       version: z.literal(1),
       mode: z.literal("personal"),
+      reusedSettings: z.literal(true).optional(),
       files: files.extend({ [personalSettings]: defaults }),
     }),
   ]);

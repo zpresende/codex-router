@@ -2,29 +2,56 @@
 
 **Codex Router picks a model and reasoning effort for each prompt.** Stay in one chat while Codex delegates the work and checks the result. Enable routing per Git project on macOS and keep your global Codex settings.
 
-[Quick start](#start) · [Releases](https://github.com/zpresende/codex-router/releases/latest) · [Configuration](#project-settings-and-monitoring) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
+[Quick start](#start) · [Benchmark](#coding-benchmark) · [Releases](https://github.com/zpresende/codex-router/releases/latest) · [Configuration](#project-settings-and-monitoring) · [Troubleshooting](#troubleshooting) · [Changelog](CHANGELOG.md)
 
 ## Routing in action
 
-| Task                                       | Worker that ran    | Result                                       |
-| ------------------------------------------ | ------------------ | -------------------------------------------- |
-| Limit the number of recent history entries | **Sol** · Medium   | Added a limit and preserved the totals       |
-| Review the cache for simultaneous writes   | **Astra** · Medium | Found a case where the newest entry was lost |
-| Fix the bug and add regression tests       | **Astra** · High   | Repaired eviction and passed five new tests  |
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/routing-demo.png">
+  <img src="docs/routing-demo.gif" width="1200" alt="In one chat, Sol Medium limits the history list, Astra Medium finds a cache bug, and Astra High fixes it and adds five passing tests.">
+</picture>
 
-In this [five-turn development session](docs/real-world-validation.md) with version 0.1.0, Codex switched from Sol to Astra for the review, then kept Astra and increased effort for the fix. The routing hook took a median of **592 ms** per turn, excluding worker execution.
+This animated replay uses paraphrased prompts from a [five-turn development session](docs/real-world-validation.md) with Codex Router 0.1.0. We verified which workers ran and checked their results. The routing hook took a median of **592 ms** across all five turns, excluding worker execution.
+
+<details>
+<summary>Read the three tasks and results</summary>
+
+| Task                                       | Worker that ran    | Result                                                              |
+| ------------------------------------------ | ------------------ | ------------------------------------------------------------------- |
+| Limit the number of recent history entries | **Sol** · Medium   | Limited the list and kept all 53 records in the totals              |
+| Review the cache for simultaneous writes   | **Astra** · Medium | Found that equal timestamps could cause the newest entry to be lost |
+| Fix the bug and add regression tests       | **Astra** · High   | Fixed the tie-breaker and passed five tests with 77 assertions      |
+
+[View the static demo](docs/routing-demo.png)
+
+</details>
+
+## Coding benchmark
+
+Across three JavaScript tasks, routing used **28.2% fewer estimated Standard credits** and took **35.1 seconds longer per turn** on average. Both approaches passed every check.
+
+| Approach                      | Estimated Standard credits per turn | Mean time | Checks passed |
+| ----------------------------- | ----------------------------------: | --------: | ------------: |
+| Direct · Astra High           |                                3.36 |   27.23 s |         48/48 |
+| Routed · Sol Low → Sol Medium |                                2.41 |   62.36 s |         48/48 |
+
+We tested pagination, CSV import and deployment status twice per approach. The 12 turns covered 24 distinct cases. We fixed the route in advance, so the comparison excludes Decisions latency and API charges.
+
+The estimates apply [Standard rates](docs/subscription-pilot.md#how-to-reproduce-the-estimate) to reported token counts, including both the Sol Low coordinator and the Sol Medium worker. We didn't measure actual subscription quota or billing.
+
+[Results by task and limitations](docs/coding-benchmark-strict.md) · [Per-turn measurements](docs/coding-benchmark-strict.jsonl)
 
 ## Before you install
 
 - **Requirements** — Use macOS on Apple Silicon or Intel, Git and a current Codex CLI. Sign in to Codex with ChatGPT and enable hooks and subagents. Only source builds require [Bun](https://bun.sh/).
-- **Cost** — The main chat and workers use your ChatGPT subscription. You also need an [OpenAI API key](https://platform.openai.com/api-keys) for [Decisions](https://developers.openai.com/api/docs/guides/decisions). Each routed prompt makes one API request that can consume [credits](https://platform.openai.com/settings/organization/billing/credit-grants). A retry adds one more request. Subscription savings haven't been measured.
+- **Cost** — The main chat and workers use your ChatGPT subscription. You also need an [OpenAI API key](https://platform.openai.com/api-keys) for [Decisions](https://developers.openai.com/api/docs/guides/decisions). Each routed prompt makes one API request that can consume [API credits](https://platform.openai.com/settings/organization/billing/credit-grants). A retry adds one more request.
 - **Privacy** — Decisions receives your prompt, including pasted text, plus any applicable notes and optional follow-up hint. The router excludes chat transcripts, workspace files and native image attachments from that request. Keep secrets out of prompts and notes.
 
 ## Start
 
 ### 1. Install the CLI
 
-**Upgrading from 1.0.0?** [Follow the upgrade instructions](CHANGELOG.md#upgrading-from-100) to keep your existing projects.
+**Already installed?** [Update Codex Router](#update-codex-router) without removing routing from your projects.
 
 For a new installation, run this command in Terminal. It downloads and runs the installer from the [latest GitHub release](https://github.com/zpresende/codex-router/releases/latest).
 
@@ -72,13 +99,15 @@ Use **↑** and **↓** to select an option and **Return** to confirm.
 | Whether to test the key   | **Skip test** saves it offline. Check your [credits](https://platform.openai.com/settings/organization/billing/credit-grants) before choosing **Send test request** for one potentially billable sample task. |
 | Whether to enable routing | Choose **Personal** to keep routing local or **Team** to prepare changes for review. **Leave routing off** is the default.                                                                                    |
 
+Setup ends with a summary of the key source, key test and routing status. If you leave routing off, the summary shows how to enable it later. Running setup again checks an existing installation and leaves its files alone.
+
 Setup outside Git only manages the default key. Key scope and installation mode are independent. You can use a default key with Personal routing or a project key with Team routing.
 
 **What might it cost?** At the [standard Decisions rate](https://developers.openai.com/api/docs/guides/decisions#pricing-and-availability), 1,000 requests averaging 1,000 uncached input tokens each cost about **$0.10**. Longer prompts and project notes increase input. Check [API usage](https://platform.openai.com/usage) after your first few sessions.
 
 ### 3. Approve the hook and try a prompt
 
-Run `codex-router status` in the project. Look for ten workers and the hook reminder.
+After installing routing, look for **Installed** or **Already installed** and ten workers in the setup summary. You can run `codex-router doctor` for an offline check or `codex-router status` to see the project settings again.
 
 ```text
 Mode              Personal · Local to this checkout
@@ -86,6 +115,7 @@ Settings          "/path/to/project/.git/codex-router-settings.json"
 Workers           10
 Route updates     On
 History           Off
+Execution hook    Off
 Follow-ups        Off
 Project note      Off
 Directory notes   0
@@ -173,6 +203,19 @@ Run `codex-router history on` to start recording future selections. After a few 
 
 Both history commands edit the active settings file. In Team mode, committing that change shares the setting. The records stay in your checkout. The report cannot measure ChatGPT subscription savings. [Read the report guide](docs/reference.md#monitoring).
 
+### See which workers ran
+
+Selections show what Decisions recommended. To also see which worker roles completed model requests, enable the optional execution hook in an installed project.
+
+```sh
+codex-router history on
+codex-router execution on
+```
+
+Review the changed hooks in Codex under `/hooks`, then start a fresh chat. After a routed prompt, run `codex-router stats`. **Worker activity** shows the worker role alongside the model Codex reported. Effort is the role's preset. Check the subagent panel for actual effort and task results.
+
+Tracking stays off by default. In Team mode, review the hook and manifest changes before sharing. Run `codex-router execution off` to remove the observer and keep previous records. [How worker activity is counted](docs/reference.md#worker-activity)
+
 [Settings and storage](docs/reference.md#project-settings-and-monitoring) · [API key management](docs/reference.md#set-up-your-api-keys) · [Installation options](docs/reference.md#installation-options)
 
 ## Common commands
@@ -187,7 +230,8 @@ Run these in the target project. Use `codex-router --help` for the full list.
 | `printf '%s' 'Check the login form' \| codex-router preview` | Inspect the request locally with project settings          |
 | `printf '%s' 'Check the login form' \| codex-router route`   | Make one live Decisions request without running a worker   |
 | `codex-router history on` or `codex-router history off`      | Start or stop recording routing metrics in this project    |
-| `codex-router stats`                                         | Show recorded usage and the ten most recent selections     |
+| `codex-router execution on` or `codex-router execution off`  | Add or remove the optional worker activity hook            |
+| `codex-router stats`                                         | Show selections and any observed worker activity           |
 | `codex-router remove`                                        | Remove routing from this project                           |
 
 ## Troubleshooting
@@ -203,9 +247,17 @@ Start with `codex-router doctor` in your project. It checks the CLI, Git, routin
 | The wrong key is active              | `DECISIONS_API_KEY` takes priority over the project key, then the default key. Unset the variable to manage Keychain entries.                |
 | Routing stops after a file edit      | Run `codex-router status`. Check the [managed file safeguards](docs/reference.md#installation-checks-and-removal) before restoring anything. |
 
+## Update Codex Router
+
+**Using the standalone 1.1.0 release?** Follow the [one-time upgrade instructions](docs/reference.md#update-from-the-standalone-110-release). If you built from source, [keep your checkout or switch to the standalone CLI](docs/reference.md#update-the-cli).
+
+Starting with **1.2.0**, run `codex-router update` from any folder to install the latest stable macOS release. To check for a newer version without installing it, use `codex-router update --check`. Updates leave your project files, Keychain entries and routing history alone.
+
 ## Remove routing
 
-Run `codex-router remove` at the root of each project you want to disable. Removal preserves saved keys, local history and edited router settings. Personal mode removes its ignore file. Move retained settings aside before reinstalling in the same mode. Back up any personal notes you need before deleting a worktree.
+Run `codex-router remove` at the root of each project you want to disable. Removal preserves saved keys, local history and any settings you edited or reused. Personal mode removes its ignore file.
+
+To reinstall, choose the same mode in `codex-router setup` or run `codex-router init --personal` or `codex-router init --team`. If the router finds previous settings, press Return to **reuse them**, or use the arrow keys to **start with defaults** or **cancel**. Starting fresh saves a private backup in this worktree's Git metadata and prints its path. Copy anything you want to keep before deleting a worktree. [Reinstalling from a script](docs/reference.md#reinstall-with-previous-settings)
 
 After removing routing from **all** projects, remove the CLI according to how you installed it.
 
@@ -216,9 +268,9 @@ After removing routing from **all** projects, remove the CLI according to how yo
 
 For an existing source checkout, follow the [build instructions](docs/reference.md#installation-options). Run `bun run check` for type checking, linting, formatting checks and offline tests. Run `bun --no-env-file tests/evaluate.ts --offline` to check case coverage without an API key.
 
-Live evaluation requires authorization and a credit check. The pilot sends 4 requests, the continuity suite 8, the core suite 24 and the full suite up to 110. Separate worker trials use ChatGPT subscription capacity. See the [evaluation guide](docs/evaluation.md) for commands, methodology and limits.
+Live evaluation requires authorization and a credit check. The pilot sends 4 requests, the continuity suite 8, the core suite 24 and the full suite up to 110. Separate worker trials use ChatGPT subscription capacity. The [coding benchmark](docs/evaluation.md#coding-benchmark) compares direct and routed execution on three JavaScript tasks. Check its 24 cases offline with `bun --no-env-file tests/benchmark.ts --offline coding`. See the [evaluation guide](docs/evaluation.md) for commands, methodology and limits.
 
-[Delegation checks](docs/delegation.md) · [Routing calibration](docs/final-calibration.md) · [Live development session](docs/real-world-validation.md) · [Worker trials](docs/worker-outcomes.md)
+[Delegation checks](docs/delegation.md) · [Routing calibration](docs/final-calibration.md) · [Live development session](docs/real-world-validation.md) · [Worker trials](docs/worker-outcomes.md) · [Subscription pilot](docs/subscription-pilot.md)
 
 ## License
 

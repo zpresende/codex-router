@@ -1,15 +1,28 @@
-import { configuration, installationInfo, type ProjectPaths } from "./project";
+import {
+  configuration,
+  installationInfo,
+  metadataDirectory,
+  observesExecution,
+  type ProjectPaths,
+} from "./project";
 import { Database } from "bun:sqlite";
 import { existsSync, lstatSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
-import { estimatedStandardUsd, RouterError, workers, type Decision } from "./decision";
+import {
+  estimatedStandardUsd,
+  models,
+  RouterError,
+  worker,
+  workers,
+  type Decision,
+} from "./decision";
 
 export function location(
   project: ProjectPaths,
   file: "codex-router.sqlite" | "codex-router-followups.sqlite" = "codex-router.sqlite",
 ) {
-  const path = join(project.gitDir, file);
+  const path = join(metadataDirectory(project), file);
   const stat = lstatSync(path, { throwIfNoEntry: false });
   if (stat && !stat.isFile()) throw new RouterError("Expected a regular file for router metadata.");
   return path;
@@ -21,7 +34,7 @@ function hasSource(db: Database) {
   return !!db.query("SELECT 1 FROM pragma_table_info('routes') WHERE name = 'source'").get();
 }
 
-export function record(project: ProjectPaths, decision: Decision, source: Source) {
+function write(project: ProjectPaths, save: (db: Database) => void) {
   const db = new Database(location(project), { create: true });
   try {
     db.transaction(() => {
@@ -29,29 +42,61 @@ export function record(project: ProjectPaths, decision: Decision, source: Source
         id INTEGER PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
         worker TEXT NOT NULL, latency_ms INTEGER NOT NULL, input_tokens INTEGER,
         retry INTEGER NOT NULL, source TEXT)`);
-      // Old non-retry rows could be either hook submissions or manual tests.
-      if (!hasSource(db)) db.run("ALTER TABLE routes ADD COLUMN source TEXT");
-      db.run("INSERT INTO routes(worker,latency_ms,input_tokens,retry,source) VALUES(?,?,?,?,?)", [
-        decision.name,
-        decision.latencyMs,
-        decision.inputTokens,
-        Number(source === "retry"),
-        source,
-      ]);
+      save(db);
     }).immediate();
   } finally {
     db.close();
   }
 }
 
-function historyState(project: ProjectPaths): "on" | "off" | "uninstalled" | "unknown" {
+export function record(project: ProjectPaths, decision: Decision, source: Source) {
+  write(project, (db) => {
+    // Old non-retry rows could be either hook submissions or manual tests.
+    if (!hasSource(db)) db.run("ALTER TABLE routes ADD COLUMN source TEXT");
+    db.run("INSERT INTO routes(worker,latency_ms,input_tokens,retry,source) VALUES(?,?,?,?,?)", [
+      decision.name,
+      decision.latencyMs,
+      decision.inputTokens,
+      Number(source === "retry"),
+      source,
+    ]);
+  });
+}
+
+export function recordExecution(
+  project: ProjectPaths,
+  turn: string,
+  role: string,
+  model: (typeof models)[number] | "other",
+) {
+  write(project, (db) => {
+    // Multiple requests and duplicate deliveries within a child turn count once.
+    db.run(`CREATE TABLE IF NOT EXISTS worker_turns(
+      turn_key TEXT PRIMARY KEY, created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+      role TEXT NOT NULL, model TEXT NOT NULL)`);
+    db.run(
+      `INSERT INTO worker_turns(turn_key,role,model) VALUES(?,?,?)
+      ON CONFLICT(turn_key) DO UPDATE SET model='mixed'
+      WHERE role=excluded.role AND model<>excluded.model`,
+      [turn, role, model],
+    );
+  });
+}
+
+function historyState(project: ProjectPaths): {
+  history: "on" | "off" | "uninstalled" | "unknown";
+  execution: boolean;
+} {
   try {
     const info = installationInfo(project.root);
-    if (!info) return "uninstalled";
-    return configuration(project, info.mode).history ? "on" : "off";
+    if (!info) return { history: "uninstalled", execution: false };
+    return {
+      history: configuration(project, info.mode).history ? "on" : "off",
+      execution: observesExecution(info),
+    };
   } catch {
     // A damaged installation must not make retained metrics inaccessible.
-    return "unknown";
+    return { history: "unknown", execution: false };
   }
 }
 
@@ -99,12 +144,33 @@ function readStats(db: Database, since: string | null) {
       ${from} ORDER BY id DESC LIMIT 10`)
         .all(since),
     );
-    return { groups, recent };
+    const hasTurns = db
+      .query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='worker_turns'")
+      .get();
+    const turn = z.object({
+      role: profile,
+      model: z.enum([...models, "other", "mixed"]),
+      created_at: entry.shape.created_at,
+    });
+    const where = "FROM worker_turns WHERE (?1 IS NULL OR created_at >= ?1)";
+    const observed = hasTurns
+      ? z
+          .array(turn)
+          .parse(
+            db
+              .query(`SELECT created_at,role,model ${where} ORDER BY rowid DESC LIMIT 10`)
+              .all(since),
+          )
+      : [];
+    const turns = hasTurns
+      ? z.object({ n: count }).parse(db.query(`SELECT count(*) n ${where}`).get(since)).n
+      : 0;
+    return { groups, recent, observed, turns };
   })();
 }
 
 function load(path: string, since: string | null) {
-  if (!existsSync(path)) return { groups: [], recent: [] };
+  if (!existsSync(path)) return { groups: [], recent: [], observed: [], turns: 0 };
   try {
     const db = new Database(path, { readonly: true });
     try {
@@ -123,7 +189,7 @@ export function stats(project: ProjectPaths, days?: number) {
   const since = days
     ? new Date(Date.now() - days * 86_400_000).toISOString().slice(0, 19).replace("T", " ")
     : null;
-  const { groups, recent } = load(location(project), since);
+  const { groups, recent, observed, turns } = load(location(project), since);
   const mean = (total: number, n: number) => Math.round((total * 10) / n) / 10;
   let requests = 0,
     retries = 0,
@@ -143,7 +209,15 @@ export function stats(project: ProjectPaths, days?: number) {
     return { ...row, mean_ms: mean(total_ms, row.requests) };
   });
   return {
-    history: historyState(project),
+    ...historyState(project),
+    workerTurns: turns,
+    recentWorkerTurns: observed.map((turn) => ({
+      ...turn,
+      modelMatchesRole:
+        turn.model === "other" || turn.model === "mixed"
+          ? null
+          : worker(turn.role).model === turn.model,
+    })),
     days: days ?? null,
     since_utc: since,
     totals: {

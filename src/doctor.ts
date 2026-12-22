@@ -13,6 +13,7 @@ import {
   configuration,
   disabledUserFeatures,
   installationInfo,
+  observesExecution,
   projectPaths,
   verifyShortcut,
 } from "./project";
@@ -176,8 +177,10 @@ export async function doctor(target: string, options: Options = {}) {
         );
       inspect(
         "hook",
-        () => checkHook(root),
-        "Submission hook matches the installed CLI.",
+        () => checkHook(root, info),
+        observesExecution(info)
+          ? "Submission and execution hooks match the installed CLI. Review both in /hooks."
+          : "Submission hook matches the installed CLI.",
         "Review .codex/hooks.json and restore the managed hook.",
       );
       inspect(
