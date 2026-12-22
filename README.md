@@ -46,7 +46,18 @@ We tested on Apple Silicon with Codex CLI 0.179.0. The [Codex engine bundled wit
 
 ### 1. Install the CLI
 
-For a fresh installation, run this in Terminal. It downloads and runs the installer from the [latest GitHub release](https://github.com/zpresende/codex-router/releases/latest). The installer checks the binary's checksum and version before placing it at `~/.local/bin/codex-router`.
+**Homebrew (recommended)** · For a fresh install on Apple Silicon or Intel, run this in Terminal.
+
+```sh
+brew install zpresende/tap/codex-router
+```
+
+The [Homebrew tap](https://github.com/zpresende/homebrew-tap) installs the precompiled macOS CLI. To update later, run `brew upgrade codex-router`. If you already have Codex Router, [update your existing installation](docs/reference.md#update-the-cli) or [review how to switch](docs/reference.md#homebrew).
+
+<details>
+<summary>Install without Homebrew</summary>
+
+This command downloads and runs the installer from the [latest GitHub release](https://github.com/zpresende/codex-router/releases/latest). The installer checks the binary's checksum and version before placing it at `~/.local/bin/codex-router`.
 
 ```sh
 (installer=$(/usr/bin/curl -qfsSL --proto '=https' https://github.com/zpresende/codex-router/releases/latest/download/install.sh) && /bin/zsh -f -c "$installer")
@@ -58,7 +69,9 @@ If `~/.local/bin` is missing from PATH, the installer may offer to add it to `~/
 export PATH="$PATH:$HOME/.local/bin"
 ```
 
-[Inspect the installer or install offline](docs/reference.md#precompiled-macos-installer) · [Homebrew (unreleased)](docs/reference.md#homebrew) · [Build from source](docs/reference.md#build-from-source) · [Update an existing installation](docs/reference.md#update-the-cli)
+[Inspect the installer or install offline](docs/reference.md#precompiled-macos-installer) · [Build from source](docs/reference.md#build-from-source)
+
+</details>
 
 ### Try the offline demo
 
@@ -77,6 +90,8 @@ Run setup **inside the Git project where you want routing**. It checks for confl
 ```sh
 codex-router setup
 ```
+
+For Homebrew installs, setup also creates the [shortcut used by Codex hooks](docs/reference.md#homebrew). Run it even if your team already enabled routing.
 
 Keep a saved key or [create a restricted key](https://platform.openai.com/api-keys) in the API project with your credits. Choose **Restricted → Model capabilities → Decisions → Request** (`POST /v1/decisions`). Leave all other permissions at **None**. If available, set a small [monthly hard limit](docs/reference.md#costs-and-spending-limits). Paste the key only into the masked terminal prompt.
 
