@@ -46,13 +46,16 @@ We tested on Apple Silicon with Codex CLI 0.179.0. The [Codex engine bundled wit
 
 ### 1. Install the CLI
 
-**Homebrew (recommended)** · For a fresh install on Apple Silicon or Intel, run this in Terminal.
+**Homebrew (recommended)**
+
+For a fresh install on Apple Silicon or Intel, use the [Codex Router tap](https://github.com/zpresende/homebrew-tap). If you already have Codex Router, [update your current installation](docs/reference.md#update-the-cli) or [review how to switch to Homebrew](docs/reference.md#homebrew) first.
 
 ```sh
 brew install zpresende/tap/codex-router
+codex-router --version
 ```
 
-The [Homebrew tap](https://github.com/zpresende/homebrew-tap) installs the precompiled macOS CLI. To update later, run `brew upgrade codex-router`. If you already have Codex Router, [update your existing installation](docs/reference.md#update-the-cli) or [review how to switch](docs/reference.md#homebrew).
+To update a Homebrew installation later, run `brew upgrade codex-router`.
 
 <details>
 <summary>Install without Homebrew</summary>
@@ -141,7 +144,9 @@ Run `codex-router stats --compare` to compare this checkout’s last seven days 
 
 ### How do I turn it off?
 
-Run `codex-router remove` at the project root. It keeps keys, history and edited or reused settings. You can [forget a key](docs/reference.md#forget-a-saved-key) separately. To remove the CLI, disable routing in every other checkout first, then [preview uninstallation](docs/reference.md#uninstall-the-cli) in the last one.
+Run `codex-router remove` at the project root. It keeps keys, history and edited or reused settings. You can [forget a key](docs/reference.md#forget-a-saved-key) separately.
+
+To remove the CLI, follow the [uninstall guide](docs/reference.md#uninstall-the-cli). If you only tried the demo with Homebrew, you can run `brew uninstall codex-router` directly.
 
 ## Documentation
 

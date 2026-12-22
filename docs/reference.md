@@ -20,6 +20,7 @@ Run `codex-router --help` for all options. Project commands use the current Git 
 | Explore the last week                 | `codex-router stats --interactive --days 7` | [Reports and filters](#monitoring)                              |
 | Compare two weeks of routing activity | `codex-router stats --compare`              | [Usage comparison](#compare-recorded-usage)                     |
 | Check the installation offline        | `codex-router doctor`                       | [Diagnostics](#diagnose-routing)                                |
+| Update the Homebrew CLI               | `brew upgrade codex-router`                 | [Upgrades](#update-the-cli)                                     |
 | Update the standalone CLI             | `codex-router update`                       | [Upgrades](#update-the-cli)                                     |
 | Disable routing here                  | `codex-router remove`                       | [Removal](#installation-checks-and-removal)                     |
 | Forget a Keychain entry               | `codex-router key remove`                   | [Key scope](#forget-a-saved-key)                                |
@@ -40,20 +41,22 @@ Run `codex-router --help` for all options. Project commands use the current Git 
 
 ### Homebrew
 
-For a fresh installation, use the [Codex Router tap](https://github.com/zpresende/homebrew-tap). Its [formula](https://github.com/zpresende/homebrew-tap/blob/main/Formula/codex-router.rb) checks the SHA-256 digest of the Apple Silicon or Intel archive and verifies the CLI version.
+We recommend the [Codex Router tap](https://github.com/zpresende/homebrew-tap) for a fresh install on Apple Silicon or Intel. Its [formula](https://github.com/zpresende/homebrew-tap/blob/main/Formula/codex-router.rb) checks the archive's SHA-256 digest and verifies the CLI version.
 
-If you're switching from another installation, check `command -v codex-router` and `ls -l ~/.local/bin/codex-router` first. [Remove the old installation](#uninstall-the-cli) before switching. Setup refuses to overwrite a different file or link.
+**Already installed?** You can [update your current installation](#update-the-cli) without switching. To switch from a standalone binary or source link, check `command -v codex-router` and `ls -l ~/.local/bin/codex-router`, then [remove the old installation](#uninstall-the-cli) before installing with Homebrew. Keep your saved keys. Setup refuses to overwrite a different file or link.
 
 ```sh
 brew install zpresende/tap/codex-router
-codex-router demo
+codex-router --version
 ```
 
-In your Git project, run `codex-router setup`, even if a teammate already enabled Team routing. Setup creates a per-user shortcut at `~/.local/bin/codex-router` before asking about credentials. This lets hooks find the CLI with a minimal PATH. The shortcut points to Homebrew's stable `opt` path and follows upgrades. It stays in place if you skip activation. Project `init` can also create the shortcut. The demo, `init --dry-run` and `setup --shared` leave it alone.
+Try `codex-router demo` offline without a key or Git project. For live routing, run `codex-router setup` in your Git project, even if a teammate already enabled Team routing. Once routing is enabled, run [`codex-router verify`](#verify-your-first-routed-prompt). If you switched installation methods, repeat setup in each checkout where you removed routing.
+
+Setup creates a per-user shortcut at `~/.local/bin/codex-router` before asking about credentials. This lets hooks find the CLI with a minimal PATH. The shortcut points to Homebrew's stable `opt` path and follows upgrades. It stays in place if you skip activation. Project `init` can also create the shortcut. The demo, `init --dry-run` and `setup --shared` leave it alone.
 
 If the shortcut points directly into `Cellar/codex-router/<version>`, it can break on upgrade. Even when that version is current, `status`, `doctor` and `verify` reject the pinned link. After confirming the target, move only the shortcut aside. Run `codex-router setup` from Homebrew in the project to recreate the stable link, then run `codex-router verify`.
 
-Use `brew outdated codex-router` to check for updates and `brew upgrade codex-router` to install them. To uninstall, [remove project routing and the hook shortcut](#uninstall-the-cli) first, then run `brew uninstall codex-router`. If you only tried the demo, you can go straight to the Homebrew uninstall command.
+See [updates](#update-the-cli) and [uninstallation](#uninstall-the-cli) for the commands to use with Homebrew.
 
 ### Precompiled macOS installer
 
@@ -116,7 +119,7 @@ Only interactive installs with zsh as the default shell and the standard configu
 
 ### Update the CLI
 
-For [Homebrew](#homebrew), run `brew upgrade codex-router`. The built-in updater leaves Homebrew installations alone, including with `--use-binary`.
+For [Homebrew](#homebrew), use `brew outdated codex-router` to check for updates and `brew upgrade codex-router` to install them. The built-in updater leaves Homebrew installations alone, including with `--use-binary`.
 
 For standalone versions 1.2.0 and later, run `codex-router update --check` to compare the installed version with the latest stable release on GitHub. Run `codex-router update` to install a newer version. Both commands work outside a Git project and accept `--json`. A successful check exits with zero whether or not an update is available. Read `updateAvailable` to decide whether to update.
 

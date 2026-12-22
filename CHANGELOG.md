@@ -12,7 +12,7 @@ Check that `codex-router --version` prints `1.4.0`, then run `codex-router docto
 
 ### Installation and first run
 
-- Both installers show progress by stage. Interactive downloads show a progress bar, and source builds summarize passing tests while keeping failures visible. Redirected logs retain the full test output.
+- The standalone and source installers show progress by stage. Interactive downloads show a progress bar, and source builds summarize passing tests while keeping failures visible. Redirected logs retain the full test output.
 - `codex-router setup` explains [Decisions costs and data sharing](docs/reference.md#costs-and-spending-limits) before key selection and recommends Personal mode for a first try when available.
 - `codex-router demo` adds [four scenarios](docs/reference.md#offline-demo) to the original five-turn chat. Compare direct and routed runs of two coding sessions, explore controlled retry cases or see how to recover from a simulated access error.
 - `codex-router verify` separates blockers from warnings in the terminal and JSON. The [illustrated walkthrough](docs/reference.md#visual-walkthrough) shows how to check hook approval, worker selection and completion.
@@ -26,7 +26,7 @@ Check that `codex-router --version` prints `1.4.0`, then run `codex-router docto
 ### Compatibility and packaging
 
 - The [Codex engine bundled with ChatGPT desktop](docs/desktop.md) ran Team and Personal workers in controlled tests with fixed Decisions responses. The desktop interface and live classification through the app remain unverified.
-- Release packaging generates a [Homebrew formula](docs/reference.md#homebrew) from the same verified macOS archives and rejects unsafe output paths. The CLI checks that Homebrew shortcuts follow upgrades. The public tap is pending publication. Use the standalone installer for now.
+- Install from the [public Homebrew tap](https://github.com/zpresende/homebrew-tap) with `brew install zpresende/tap/codex-router`. The formula uses the same macOS archives as the standalone installer. Release packaging rejects unsafe output paths, and the CLI checks that the [hook shortcut](docs/reference.md#homebrew) follows Homebrew upgrades.
 
 ## 1.3.0 — 2026-12-22
 
