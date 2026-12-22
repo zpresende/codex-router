@@ -28,9 +28,10 @@ import {
 } from "./project";
 import { coordinator, routerCommand, type InstallMode } from "./installation";
 import { record, stats } from "./history";
+import { probeToken, reportProbe } from "./probe";
 import { openFollowUps } from "./followups";
 import { credential, runSetup, saveKey } from "./credentials";
-import { chooseSettings, formatResult, help, terminal } from "./terminal";
+import { browseStats, chooseSettings, formatResult, help, terminal } from "./terminal";
 
 const inputSchema = z.object({
   hook_event_name: z.string(),
@@ -96,6 +97,7 @@ const errorText = (error: unknown) =>
 export async function hook(raw: string, run = classify, times?: HookTimes) {
   const start = performance.now();
   let cache: ReturnType<typeof openFollowUps> | undefined;
+  let probe: { project: ProjectPaths; token: string } | undefined;
   try {
     const parsed = inputSchema.safeParse(JSON.parse(raw));
     if (!parsed.success) throw new RouterError("Invalid Codex event.");
@@ -106,9 +108,12 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
       event.agent_type?.startsWith("routed_")
     )
       return {};
-    if (!event.prompt?.trim()) throw new RouterError("Include a text description for routing.");
+    const trimmed = event.prompt?.trim();
+    if (!trimmed || !event.prompt) throw new RouterError("Include a text description for routing.");
     const cwd = event.cwd ?? process.cwd();
     const project = projectPaths(cwd);
+    const token = probeToken(trimmed);
+    if (token) probe = { project, token };
     const cfg = routingConfig(project, cwd);
     const ready = performance.now();
     if (times) times.projectMs = Math.round(ready - start);
@@ -129,6 +134,7 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
     } catch {
       warning = true;
     }
+    if (probe) await reportProbe(project, probe.token, role.name);
     const visibility =
       cfg.showRoute === false
         ? ""
@@ -153,6 +159,7 @@ export async function hook(raw: string, run = classify, times?: HookTimes) {
       },
     };
   } catch (error) {
+    if (probe) await reportProbe(probe.project, probe.token, "blocked");
     return { decision: "block", reason: errorText(error) };
   } finally {
     cache?.close();
@@ -170,6 +177,12 @@ export async function main(args: string[]) {
     console.log(help());
     return;
   }
+  if (action === "demo") {
+    if (args.length > 2 || (a !== undefined && a !== "--json"))
+      throw new RouterError("Usage: codex-router demo [--json]");
+    const { runDemo } = await import("./demo");
+    return runDemo(a === "--json");
+  }
   if (action === "hook") {
     const data = await Bun.stdin.text();
     const times = a === "--timings" ? {} : undefined;
@@ -182,6 +195,10 @@ export async function main(args: string[]) {
     const { observe } = await import("./execution");
     observe(await stdin());
     return;
+  }
+  if (action === "uninstall" || (action === "key" && a === "remove")) {
+    const { runCleanup } = await import("./cleanup");
+    return runCleanup(action, args.slice(action === "key" ? 2 : 1));
   }
   if (action === "update") {
     const flags = new Set(args.slice(1));
@@ -205,13 +222,16 @@ export async function main(args: string[]) {
       );
     }
   }
-  if (action === "doctor" || action === "stats") {
+  if (action === "doctor" || action === "verify" || action === "stats") {
     let target: string | undefined;
     let json = false;
     let days: number | undefined;
+    let interactive = false;
     for (let i = 1; i < args.length; i++) {
       const arg = args[i];
-      if (arg === "--json" && !json) json = true;
+      if (arg === "--json" && !json && !interactive) json = true;
+      else if (action === "stats" && arg === "--interactive" && !interactive && !json)
+        interactive = true;
       else if (
         action === "stats" &&
         arg === "--days" &&
@@ -223,11 +243,20 @@ export async function main(args: string[]) {
       else
         throw new RouterError(
           action === "stats"
-            ? "Usage: codex-router stats [--days 1-9999] [--json] [path]"
-            : "Usage: codex-router doctor [--json] [path]",
+            ? "Usage: codex-router stats [--days 1-9999] [--json | --interactive] [path]"
+            : `Usage: codex-router ${action} [--json] [path]`,
         );
     }
-    if (action === "stats") return stats(projectPaths(target), days);
+    if (action === "stats") {
+      const read = (period?: number) => stats(projectPaths(target), period);
+      if (interactive && process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY)
+        return browseStats(read, days);
+      return read(days);
+    }
+    if (action === "verify") {
+      const { runVerify } = await import("./verify");
+      return runVerify(target ?? process.cwd(), json);
+    }
     const { doctor } = await import("./doctor");
     return doctor(target ?? process.cwd());
   }

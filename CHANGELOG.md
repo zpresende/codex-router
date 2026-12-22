@@ -1,5 +1,37 @@
 # Changelog
 
+## 1.3.0 — 2026-12-22
+
+You can now try routing offline, keep existing Codex hooks and verify your first routed prompt. New terminal commands help you explore routing history, forget saved keys and uninstall the CLI.
+
+### Upgrading from 1.2.0
+
+Run `codex-router update` for the standalone macOS CLI. If you use a source link, [rebuild the linked checkout](docs/reference.md#build-from-source) with the 1.3.0 source. Existing Personal and Team installations, keys and history stay in place. You can skip setup.
+
+Check that `codex-router --version` prints `1.3.0`, then run `codex-router doctor` in an enabled project. Before committing a Team installation that shares an existing hook file, make sure your teammates have upgraded too.
+
+### Installation and first run
+
+- Both installers can [add `~/.local/bin` to PATH](docs/reference.md#using-codex-router-in-your-terminal) in interactive zsh terminals. The edit requires confirmation and keeps existing commands first.
+- Run `codex-router demo` to step through a [recorded five-turn chat](docs/reference.md#offline-demo). It works outside Git without an API key, network access or subscription turns.
+- `setup` checks for [project conflicts](docs/reference.md#resolve-setup-conflicts) before reading keys and offers only available installation modes. It rechecks the checkout after the final Keychain read and restores the previous default if switching away from a project key fails.
+- `codex-router verify` starts with offline diagnostics and guides you through [hook approval, worker selection and execution checks](docs/reference.md#verify-your-first-routed-prompt). Only the prompt you choose to submit in Codex uses API credits and subscription capacity.
+
+### Existing Codex hooks
+
+- [Team mode](docs/reference.md#existing-codex-hooks) can append router groups to an existing `.codex/hooks.json`. Removal preserves other groups and their formatting. Personal mode leaves existing JSON untouched and uses a new local `.codex/config.toml` when that path is free.
+- Setup and diagnostics flag duplicate router commands and incompatible hook files. Review `/hooks` before enabling routing. Matching hooks can run concurrently, so another hook cannot reliably screen a prompt before Decisions receives it. In linked worktrees, Codex may load hooks from the main checkout.
+
+### Statistics and removal
+
+- Use `codex-router stats --interactive` to [browse profiles, recent selections and observed worker activity](docs/reference.md#monitoring), change the time range or refresh. Plain `stats` stays noninteractive and piped output stays JSON.
+- `codex-router key remove` [forgets a project or default key](docs/reference.md#forget-a-saved-key) in macOS Keychain. The key remains active at OpenAI. Plain `codex-router remove` still removes only project routing.
+- Run `codex-router remove` in other enabled checkouts first. In the last checkout, [preview removal](docs/reference.md#uninstall-the-cli) with `codex-router uninstall --dry-run`, then run `codex-router uninstall` to review and confirm. Keys are kept by default. Broken Git metadata or leftover router commands without a manifest stop uninstallation.
+
+### Automatic routing benchmark
+
+In [two three-turn development sessions](docs/session-benchmark.md) on the 1.2.0 development checkout, direct Astra High and automatic routing each passed all 73 checks. Decisions selected Sol High every time. Including coordination, routing used 12.3% fewer estimated Standard credits and took 47.6 seconds longer per turn on average. The separate API cost estimate was $0.000473 for six Decisions requests. We didn't measure actual subscription quota or billing.
+
 ## 1.2.0 — 2026-12-22
 
 Codex Router can now update itself, reuse settings when you reinstall routing and show which worker models handled requests.

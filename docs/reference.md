@@ -38,11 +38,24 @@ codex-router --version
 codex-router --help
 ```
 
-If your shell cannot find the command, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` and open a new terminal. The installer prints this instruction when needed and leaves shell startup files unchanged.
-
 Rebuilding the executable updates the command automatically. Hooks and retries use the quoted shortcut `"$HOME/.local/bin/codex-router"`. Codex expands the home directory at runtime, so the generated files contain no local username or checkout path. Each user needs a working shortcut, even if Codex starts with a minimal PATH.
 
-Before uninstalling, run `codex-router remove /path/to/project` in each enabled project. Then run `zsh scripts/setup.command --unlink` from the same checkout. Unlinking alone leaves the executable, project hooks and Keychain entries intact, but hooks cannot run until you restore the shortcut.
+Use [`codex-router uninstall`](#uninstall-the-cli) to remove a working installation. For a broken source link, run `zsh scripts/setup.command --unlink` from the checkout that created it. This only removes its own shortcut. Enabled hooks require the shortcut, so disable routing in each project first.
+
+### Using codex-router in your terminal
+
+You can always run `~/.local/bin/codex-router setup` from your Git project. To use `codex-router` by name, your shell needs to find `~/.local/bin` on PATH.
+
+When that directory is missing, the macOS and source installers can offer to append one line to `~/.zshrc`. Review the line and type `y` or `yes` to accept. Return skips the change. The line adds `~/.local/bin` at the end of PATH only when missing, so existing commands keep their priority.
+
+The change takes effect in new zsh terminals. To use the command immediately in the current zsh or bash terminal, run the following if the directory is missing.
+
+```sh
+export PATH="$PATH:$HOME/.local/bin"
+codex-router --version
+```
+
+Only interactive installs with zsh as the default shell and the standard configuration directory offer the edit. For another shell, a custom `ZDOTDIR`, or a linked or read-only startup file, manage PATH in your shell settings. The installer never loads your `.zshrc`. Removing the CLI leaves PATH alone because other tools may use the same directory.
 
 ### Update the CLI
 
@@ -115,6 +128,8 @@ If verification fails, saved keys stay unchanged. For HTTP 401, check the key an
 
 ### Choose and verify a key
 
+In a Git checkout, setup first validates an existing installation or checks both Personal and Team modes without writing files. If either mode is blocked, setup explains the conflict before key selection. [Review recovery options](#resolve-setup-conflicts) before changing any project files.
+
 Use **↑** and **↓** to highlight an option, or type the shortcut in brackets. Press **Return** to confirm the highlighted choice. Valid shortcuts appear as you type. Use Backspace to edit or Ctrl+C to cancel the current prompt.
 
 API keys stay masked with up to eight dots. If you accidentally paste a key into a menu, setup shows “Invalid choice” and keeps the key hidden.
@@ -126,17 +141,25 @@ API keys stay masked with up to eight dots. If you accidentally paste a key into
 
 The final summary shows which key source applies and whether you tested it. **Skipped** means setup made no API request. **Off** means the key is configured and you can enable routing later with `codex-router init --personal` or `codex-router init --team`. Outside Git or with `--shared`, setup leaves project installations alone.
 
-For **Installed** and **Already installed**, setup checks local files and reports the mode, worker count and current settings. It leaves an existing installation in place. Follow the checklist to review the hook in Codex and try your first prompt. Only Codex can show whether a worker actually ran. If setup finds a broken installation, run `codex-router doctor` in that checkout before trying again.
+For **Installed** and **Already installed**, setup checks local files and reports the mode, worker count and current settings. It leaves an existing installation in place. Run [`codex-router verify`](#verify-your-first-routed-prompt) to review the hook and try your first prompt. Only Codex can show whether a worker actually ran. If setup finds a broken installation, run `codex-router doctor` in that checkout before trying again.
 
-To switch a project back to the default key, run setup for that project and type `shared` when asked whether to keep its own key. Confirm removal of the project key from Keychain. This does not revoke the key at OpenAI.
+To switch a project back to the default key, run setup for that project and choose **Use default key**. Setup checks that a default is saved. To forget a project key even without a replacement, use [`codex-router key remove --project`](#forget-a-saved-key).
 
 ### How the router selects a key
 
-A nonempty `DECISIONS_API_KEY` takes priority over both saved keys. Setup uses it without accessing Keychain. Unset it to manage saved keys. Outside macOS use the environment variable.
+A nonempty `DECISIONS_API_KEY` takes priority over both saved keys. Setup uses it without accessing Keychain. Unset it to manage saved keys through setup. Explicit key removal can still access the selected Keychain entry. Outside macOS use the environment variable.
 
 On macOS, keys stay in Keychain under **Codex Decisions**. The default account is `router`. Each project account uses a hash of the checkout's absolute path and local Git metadata identity. Subdirectories share a key with their Git root. Separate clones and worktrees have separate accounts. If you move or recreate a checkout, run setup again before routing. Without a matching project key, the router uses the default key. If a project key is invalid or inaccessible, routing stops.
 
 For automation, `codex-router key` accepts piped input and replaces only the default key without prompting or verifying. Never put keys in command arguments, configuration files or chat.
+
+## Offline demo
+
+Run `codex-router demo` in a terminal to explore a [recorded development session](real-world-validation.md) with Codex Router 0.1.0. Select a turn with ↑/↓ or 1–5 and press Return. The next turn is then selected automatically. Choose **a** to replay the entire chat or **q** to exit, then press Return.
+
+The prompts are paraphrased. The model and effort were verified in the original session. **Routing hook** measures the hook alone. **Full turn** includes that time plus coordination, worker execution and verification.
+
+The demo works outside Git and reads no credentials, project settings or history. It makes no requests and starts no workers. Use `codex-router demo --json` for the complete recording. Redirected streams also select JSON automatically. The demo ignores piped input.
 
 ## Enable routing separately
 
@@ -145,22 +168,81 @@ To review a sample request locally before enabling a project, run `printf '%s' '
 1. If you already enabled routing during setup, skip to step 3. Otherwise, choose a trusted Git repository and work from its root. Make sure `~/.local/bin/codex-router` points to the build you intend to use. The compiled CLI checks this before installation.
 2. Run `codex-router init --personal /path/to/project` from any directory for a local installation. For Team mode use `codex-router init --team /path/to/project`. Plain `init` and `zsh scripts/enable.command /path/to/project` select Team. These commands leave credentials alone.
 3. Edit the settings file shown by `codex-router status` if you want project-specific classification. Keep its context brief and free of private data.
-4. Open the target as a trusted Codex project. Review the hook in **Settings → Hooks** or `/hooks` and start a fresh chat. Verify the coordinator setting. The default is Sol Low when no project configuration existed. Existing project settings and manual model choices take precedence over this suggested setup.
-5. Try a simple question. Check the subagent panel for the requested worker and evidence it actually ran. A successful Decisions response only confirms the recommendation.
+4. Run [`codex-router verify`](#verify-your-first-routed-prompt) in the checkout. The default coordinator is Sol Low when no project configuration existed. Existing project settings and manual model choices take precedence.
+
+## Verify your first routed prompt
+
+```sh
+codex-router verify
+codex-router verify --json /path/to/project
+```
+
+The optional key test in `setup` sends a synthetic Decisions request without running Codex. The separate `verify` command starts with the [local doctor checks](#diagnose-routing). It never calls Decisions, starts Codex, approves hooks or changes your installation. Choose **Finish offline** to stop here.
+
+1. **Review the hook.** Open this checkout in Codex, signed in with ChatGPT. In `/hooks`, find the exact `UserPromptSubmit` command and source file printed by the guide. Check for [other prompt hooks](#existing-codex-hooks) and [linked worktree overrides](#worktrees-and-branch-switches). Approve the command only if you trust it. Start a new chat with Sol Low.
+2. **Submit one prompt yourself.** Check [available credits](https://platform.openai.com/settings/organization/billing/credit-grants), then choose **Show prompt**. Keep the terminal open. Paste the entire line, including its unique check code, into the new chat once. This is a regular routed turn. It uses ChatGPT and can spend API credits. Decisions receives the prompt and applicable configured notes. Your existing history and follow-up preferences apply.
+3. **Check the selection.** After Codex replies, press Return in the terminal. Only a matching submission hook result for this checkout and check code counts. The guide works even with route updates, history and worker tracking off. Checking again sends no request.
+4. **Check execution in Codex.** Look for a completed child task in the subagent panel. Compare its role, model and effort to the selection, then check its answer. The expected sum is 42. Choose **Could not confirm** if details are missing. The guide records no confirmation and never infers execution from the answer, a progress message or a nearby history entry.
+
+| What happened                  | What to check                                                                                                                                                                                                                                       |
+| ------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Hook missing or disabled       | Review project trust, the file path and hook approval in `/hooks`. Reopen the project in Codex.                                                                                                                                                     |
+| No matching result             | Wait for the reply, then choose **Check result** again without resending the prompt. Confirm both processes use the same Mac, user, checkout and current router build. A sandbox can prevent local communication. Missing evidence is inconclusive. |
+| Blocked or duplicate results   | Review the error in Codex, inspect `/hooks` for repeated commands and run `codex-router doctor`. Check API usage before trying again.                                                                                                               |
+| No worker or unexpected result | Check subagent support, permissions, the coordinator's instructions and any escalation in the same turn.                                                                                                                                            |
+
+While the guide waits, it listens on a temporary Unix socket in a private directory under `/tmp`. The hook sends a fixed-size digest derived from the check code and a known profile or blocked outcome. The guide keeps the result in memory and closes the socket on completion or cancellation. It reads no transcripts and needs no history database. This local signal helps diagnose routing. It cannot authenticate the client or establish hook approval.
+
+Using `--json` or redirecting any standard stream runs just the offline checks. The JSON report includes `local.ok`, `hookApproval`, `selection` and `workerExecution`. Live fields remain unchecked or null. A failed local check exits with 1. In the interactive guide, a missing hook, blocked or duplicate result, or unconfirmed worker also exits with 1. A successful local check followed by **Finish offline** exits with 0.
 
 ## Git and installation modes
 
 Run `codex-router init --personal --dry-run /path/to/project` to list affected paths without writing files. Substitute `--team` to preview a shared installation. The installation repeats the checks and verifies the result. Both modes preserve existing Codex configuration and reject conflicting hooks, agent names, instruction overrides, symlinks or disabled hooks and agents.
 
+### Existing Codex hooks
+
+Run `codex-router init --personal --dry-run` or `codex-router init --team --dry-run` to see which files would change. Existing inline hooks in `.codex/config.toml` stay in place.
+
+| Existing project files   | Personal                                                        | Team                                      |
+| ------------------------ | --------------------------------------------------------------- | ----------------------------------------- |
+| No `.codex/hooks.json`   | Creates a local hook file                                       | Creates a hook file for review in Git     |
+| Only `.codex/hooks.json` | Creates a local `.codex/config.toml` with the router commands   | Appends a group to the existing hook file |
+| Both files               | Unavailable because either change would affect an existing file | Appends a group to `.codex/hooks.json`    |
+
+**Check what other hooks do before approving routing.** [Codex runs matching command hooks concurrently](https://learn.chatgpt.com/docs/hooks). Even if a different `UserPromptSubmit` hook rejects a prompt, Decisions may already have received it and consumed credits. Leave routing off if a hook must screen prompts before transmission. Review user, system, plugin and nested project hooks separately in `/hooks`. Setup checks the project root only.
+
+Codex may warn when it loads hooks from both project files. Review each command in `/hooks` and approve only those you trust. Copying a command into both files can run it twice.
+
+In a shared JSON file the router adds its own unconditional group after any existing groups. It keeps existing commands, matchers and their order. The manifest identifies the router template without copying existing commands. You can edit other groups while routing is installed. Preserve the generated groups exactly, including their formatting. Removal strips only those groups and keeps the file. If you also use `execution on`, the same rules apply to the observer.
+
+Codex CLI 0.179.0 skips the entire JSON file if it contains top-level fields other than `description` and `hooks`, including `$schema`. For `mcp_tool` handlers, omit `input` or supply a JSON object. A command's `async` must be a boolean when present. Optional fields such as `matcher`, `timeout` and `statusMessage` can be `null`. Check the commands in `/hooks` after correcting the file.
+
+### Resolve setup conflicts
+
+Run `codex-router doctor` in the checkout. When routing is absent, it checks both modes and skips credential lookup. Setup offers only available modes and always defaults to leaving routing off.
+
+| What you see                  | How to proceed                                                                                                                                                          |
+| ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Invalid hook file             | Check the JSON or TOML, event arrays, groups and handlers. Resolve duplicate JSON keys before retrying.                                                                 |
+| Existing Codex Router command | Review `/hooks` and the project files for a duplicate `codex-router hook` or `codex-router observe`. Restore an incomplete installation before trying to install again. |
+| Personal unavailable          | Review tracked or staged files and existing `.codex/.gitignore` rules. Choose Team only if you intend to create changes for Git.                                        |
+| Team unavailable              | Check the project instruction limit and `.codex/router.json`. Personal mode can leave those files untouched.                                                            |
+| Neither mode available        | Resolve the reported issue or choose another project. To manage just the default key, run `codex-router setup --shared`.                                                |
+| Incomplete installation       | Restore the original managed files and manifest from a trusted copy. Run `codex-router doctor` again before retrying setup.                                             |
+
+Setup rechecks the project before an optional test request and after the last Keychain read before each key change. If a new conflict stops setup during verification, the test may already have used API credits. If you already saved a key and routing fails later, the key stays in Keychain. After resolving the issue, run `codex-router setup` again and keep that key. You can skip the test.
+
 ### Personal
 
 Choose this mode when only you want routing. The submission hook supplies the coordinator instructions with the selected worker on each turn. The router leaves the team's `AGENTS.md`, the root `.gitignore`, Git configuration, index and shared worktree exclusions alone.
 
-The installer creates a self-ignoring `.codex/.gitignore` with exact paths for the files it generates. Other Codex files remain subject to the project's own rules. A linked worktree has its own files and activation. Installation stops if a managed path is tracked or staged, a conflicting ignore file exists, or Git cannot verify the exclusions. It never silently switches to Team mode.
+The installer creates a self-ignoring `.codex/.gitignore` with exact paths for the files it generates. Other Codex files remain subject to the project's own rules. A linked worktree has its own router files. [Check which hooks Codex loads](#worktrees-and-branch-switches). Installation stops if a managed path is tracked or staged, a conflicting ignore file exists, or Git cannot verify the exclusions. It never silently switches to Team mode.
 
 Personal settings live in `codex-router-settings.json` under the checkout's Git directory. The CLI creates the file with owner-only permissions. Personal mode leaves a branch's `.codex/router.json` alone. History changes normally use a temporary file in Git metadata. If Git metadata and Team settings live on different filesystems, the atomic rename may fail. In that case edit the Team setting directly.
 
 ### Worktrees and branch switches
+
+**Verify the source paths in `/hooks` before submitting a prompt.** [Codex can load hooks from the main checkout](https://learn.chatgpt.com/docs/hooks#where-codex-looks-for-hooks). In offline checks with Codex CLI 0.179.0, `hooks/list` skipped project hooks installed only in the linked worktree, including inline hooks. Setup, status and doctor warn about this. They inspect local project files and leave the main checkout untouched. If you need independent hooks, use a separate clone.
 
 Use `codex-router status` inside each worktree to check its installation and settings path. Each linked worktree uses its own directory from `git rev-parse --absolute-git-dir` for personal settings, history and follow-up hints. Install Personal mode separately in each worktree that needs it. A committed Team installation follows the branch. Each checkout can have its own Keychain item or use the shared default.
 
@@ -265,13 +347,19 @@ The router rechecks recording after each Decisions response. Turning history off
 | -------------------------------------------- | -------------------------------------------------- |
 | `codex-router stats`                         | All recorded selections and the ten latest entries |
 | `codex-router stats --days 7`                | Selections from the last seven 24-hour periods     |
+| `codex-router stats --interactive`           | Browse the overview and details with arrow keys    |
+| `codex-router stats --interactive --days 7`  | Open the interactive report on the last seven days |
 | `codex-router stats --json /path/to/project` | A machine-readable snapshot for another checkout   |
 
-Use `--days` with a whole number from 1 to 9,999. Time filtering applies to both the summary and the recent list. Times are UTC. Piping the report also returns JSON with the recording setting, time range, totals, profile breakdown and recent selections.
+Use `--days` with a whole number from 1 to 9,999. The time range applies to selections and worker observations. Times are UTC. The report is read-only and works with retained records even after routing is removed.
 
-- **Selections** count successful recommendations while history was enabled. The report separates submitted prompts, manual `route` checks and complexity retries. Older entries without a known source appear as unknown. Profile percentages include all recorded sources in the period.
+In the interactive report, use **↑/↓** or type a shortcut and press **Return**. Choose **Overview** (`o`), **Profiles** (`p`), **Recent selections** (`s`) or **Worker activity** (`w`). All four views use the same snapshot. **Time range** (`t`) loads the last 24 hours, 7 days, 30 days or all time. **Refresh** (`r`) reloads the current period. **Exit** (`q`) is the default.
+
+The menu requires an interactive terminal. With redirected output, `stats` always returns a JSON snapshot, even with `--interactive`. Use `--json` on its own to force JSON in a terminal. The bars and percentages are calculated for display from the existing profile counts.
+
+- **Selections** count successful recommendations while history was enabled. The report separates submitted prompts, manual `route` checks and complexity retries. Older entries without a known source appear as unknown. The model bars combine all effort levels. Both model and profile shares include all recorded sources in the period. Recent selections show up to ten entries, newest first. A dash in the token column means usage was unreported.
 - **Mean latency** measures Decisions response time across the selected requests. Hook startup and worker execution are excluded. The configured request timeout ranges from 1,000 to 15,000 ms.
-- **Estimated input cost** uses the [standard uncached rate](#costs-and-spending-limits) for reported tokens only. Check the coverage count. Missing usage stays unknown, and partial totals cover only the reporting requests. Setup verification, failures and periods with recording off are excluded. Check [API usage](https://platform.openai.com/usage) for actual charges. The router cannot measure subscription usage or savings.
+- **Estimated input cost** uses the [standard uncached rate](#costs-and-spending-limits) for reported tokens only. For example, **Token coverage** of 8 of 10 means the **Partial estimate** covers eight selections. A reported zero counts toward coverage. If no selection reported usage, the estimate is unavailable. Setup verification, failures and periods with recording off are excluded. Check [API usage](https://platform.openai.com/usage) for actual charges. The router cannot measure subscription usage or savings.
 
 The local `codex-router.sqlite` database in the checkout's Git metadata stores timestamps, selected profiles, request sources, retry flags, latency and reported input token counts. It excludes prompts, notes, API keys, chat identifiers and raw answers. Turning off history or removing routing preserves the database. You can still read it with `stats`. Codex and OpenAI have their own data handling settings.
 
@@ -279,7 +367,7 @@ Run `codex-router --help` to see commands grouped by task. In a terminal, setup,
 
 ### Worker activity
 
-Run `codex-router history on` and then `codex-router execution on` in the checkout. The second command adds an asynchronous [PostModelRequest hook](https://learn.chatgpt.com/docs/hooks#premodelrequest-and-postmodelrequest) to `.codex/hooks.json` and updates its digest in `.codex/router-install.json`. Both files remain local in Personal mode. In Team mode, everyone sharing the change needs a CLI that supports the observer. Review the hooks in `/hooks` after changing them and start a fresh chat.
+Run `codex-router history on` and then `codex-router execution on` in the checkout. The second command adds an asynchronous [PostModelRequest hook](https://learn.chatgpt.com/docs/hooks#premodelrequest-and-postmodelrequest) alongside the submission hook in `.codex/hooks.json` or the [generated Personal configuration](#existing-codex-hooks) and updates the router digest in `.codex/router-install.json`. Both files remain local in Personal mode. In Team mode, everyone sharing the change needs a CLI that supports the observer. Review the hooks in `/hooks` after changing them and start a fresh chat.
 
 The observer runs locally after model request attempts, including coordinator attempts. It makes no API calls. Only completed sampling requests from recognized router workers count. The observer ignores coordinator events, failed or cancelled requests, compaction and events missing the required child identity. The [Codex CLI 0.179.0 event schema](https://github.com/openai/codex/blob/rust-v0.179.0/codex-rs/hooks/schema/generated/model-request.command.input.schema.json) supplies a model and child role but no reasoning effort. Other clients can omit these events. Background events can arrive late or be missed.
 
@@ -312,8 +400,37 @@ The command exits with `1` for a failed check, including when routing is off, an
 
 ## Installation checks and removal
 
-Run `codex-router status` to check the shortcut and project installation. It exits with an error for inconsistent installations, including a different hook command, incomplete manifest, disabled features, changed worker definitions, missing Team instructions or exposed Personal files. The hook, `route` and `retry` check the installation before reading credentials and again before contacting Decisions. A retained settings file alone cannot authorize routing. Managed files are checked byte for byte, including whitespace. Valid edits to the active settings file and instructions outside the marked section are supported.
+Run `codex-router status` to check the shortcut and project installation. It exits with an error for inconsistent installations, including a different hook command, incomplete manifest, disabled features, changed worker definitions, missing Team instructions or exposed Personal files. The hook, `route` and `retry` check the installation before reading credentials and again before contacting Decisions. A retained settings file alone cannot authorize routing. Generated files and router groups in shared JSON are checked byte for byte, including whitespace. Valid edits to the active settings file and instructions outside the marked section are supported.
 
-Removal checks the manifest and protected files before making changes and verifies the result. If the manifest is damaged, restore the original from a trusted copy. Restore or move aside edited managed files before retrying removal. A moved executable can still remove an intact installation. [Reinstall with previous settings](#reinstall-with-previous-settings) to restore your preferences. Removal preserves both default and project keys. Reinstalling in the same checkout reuses the saved key. Use Keychain Access to remove unused credentials.
+Removal checks the manifest and protected files before making changes and verifies the result. If the manifest is damaged, restore the original from a trusted copy. Restore or move aside edited managed files before retrying removal. A moved executable can still remove an intact installation. [Reinstall with previous settings](#reinstall-with-previous-settings) to restore your preferences. Removal preserves both default and project keys. Reinstalling in the same checkout reuses the saved key. To forget either key separately, follow the steps below.
+
+### Forget a saved key
+
+Run `codex-router key remove` for an interactive choice, or select a specific entry up front.
+
+| Command                                    | Keychain entry                                                      |
+| ------------------------------------------ | ------------------------------------------------------------------- |
+| `codex-router key remove --project [path]` | Only the Git checkout containing the directory, even after `remove` |
+| `codex-router key remove --shared`         | Only the default key, from any directory                            |
+
+Review the scope and press Return on **Cancel** to keep the key, or select **Remove saved key** and press Return. A missing entry leaves all other keys alone. After project key removal, routing uses the default if available. Projects relying on a removed default need a replacement. Run `codex-router doctor` in an enabled checkout to check the active source.
+
+Removing a local copy leaves `DECISIONS_API_KEY` and the [key at OpenAI](https://platform.openai.com/api-keys) unchanged. Unset the variable and remove its assignment from your shell configuration if you no longer want it. Revoke the key at OpenAI if you want to invalidate it everywhere. Remove project keys **before moving or deleting a checkout**. For an old checkout you can no longer access, inspect **Codex Decisions** in Keychain Access. Only delete entries you can identify.
+
+### Uninstall the CLI
+
+1. Close active Codex sessions. In every other enabled checkout or worktree, run `codex-router remove` at its root. If you also want to forget its local key, run `codex-router key remove --project` there. The CLI has no project registry. Leaving a hook enabled after uninstall will break routing there.
+2. Run `codex-router uninstall --dry-run` in the last checkout, or outside Git if all projects are disabled. The preview checks the installed command and any current project removal without reading keys, changing files or sending requests.
+3. Run `codex-router uninstall`. Keep all keys by default or select this checkout's key, the default, or both. Only selected entries are read. Check the checkout path and installation type before choosing **Uninstall Codex Router**. In Team mode, coordinate with teammates and review the resulting Git changes. Return on **Cancel** leaves everything unchanged.
+
+The command uses the same safeguards as `remove`, then forgets selected keys and finally removes the running standalone binary or its source shortcut at `~/.local/bin/codex-router`. If a later step fails, earlier changes may already have taken effect. Review the reported steps before retrying. `key remove` and `uninstall` require an interactive terminal for confirmation. Redirecting stdout returns JSON. The uninstall preview also works without a terminal.
+
+If Git cannot identify the checkout, run `git status` and repair the reported problem before retrying. If a router command remains in a shared hook file after a partial revert, restore the original manifest and matching managed files from a trusted copy. Run `codex-router doctor` and repeat the uninstall preview. Preserve the other hook groups.
+
+**Optional cleanup**. Review these items before deleting anything you might want to keep.
+
+- Edited or reused settings stay at the reported path. In each checkout, `git rev-parse --absolute-git-dir` locates its own Git metadata. With all hooks stopped, you can discard `codex-router.sqlite` (history), `codex-router-followups.sqlite` (hints), `codex-router-settings.json` (Personal settings) and individual `codex-router-settings-backup-…json` backups there. Team settings live in `.codex/router.json`. Check for shared or tracked changes first.
+- Source installs leave the checkout and its build intact. Review your work before deleting a dedicated source checkout, normally `~/.local/share/codex-router`. A development link can point to a different directory.
+- The PATH entry for `~/.local/bin` may serve other tools. Only remove the [installer's line](#using-codex-router-in-your-terminal) from `~/.zshrc` if you no longer need it. Keep the directory and other commands intact.
 
 [Back to the quick start](../README.md#start) · [Evaluation guide](evaluation.md)

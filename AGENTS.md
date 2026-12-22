@@ -22,17 +22,39 @@ subscription usage.
   a release requires `--use-binary`. Keep `--check` read-only and use mocked downloads
   and temporary homes in tests. The installer only upgrades known 1.1.0 binaries with
   the explicit `--upgrade-1.1.0` option.
+- Load `src/cleanup.ts` only for `key remove` and `uninstall`. Keep plain `remove`
+  scoped to project files. Preview uninstall without reading keys. Require interactive
+  confirmation and keep all keys by default. Address selected Keychain items directly,
+  rechecking the checkout and saved value before deletion. Reuse project removal checks,
+  then forget approved keys and remove the verified installed executable or link last.
+  Stop on Git discovery errors or orphaned router commands in JSON or inline hooks.
+  Preserve source checkouts, other worktrees, local records, backups and shell settings.
+  Test with injected stores and disposable homes only.
 - `src/terminal.ts` formats interactive output. Respect `NO_COLOR`, keep hook responses and
   piped command results machine-readable, and mask API keys with at most eight dots. Show
   only recognized shortcut prefixes and fixed labels in menus. Support up and down arrows
   and require Return to confirm. Default to skipping verification and leaving routing off.
+- Load `src/demo.ts` only for `demo`. Replay the verified historical session with paraphrased
+  prompts. Keep the demo independent of Git, credentials, workers, network and local history.
+- Load `src/verify.ts` only for `verify`. Start with doctor and default to finishing
+  offline. Never submit the test, start Codex or change settings from the guide.
+  Only the user submits the synthetic prompt after reviewing trust and credits.
+  `src/probe.ts` matches that exact one-time prompt in the same checkout through a
+  private temporary Unix socket. Send only an outcome digest. Keep ordinary hooks
+  free of socket I/O and preserve routing if reporting fails. Keep results in memory,
+  close on cancellation and require a separate manual worker check in Codex.
 - `src/credentials.ts` handles interactive `setup` and credential selection. Use the environment
   override, then the checkout's Keychain item, then the shared item. Stop on invalid or
   inaccessible credentials. Verify before saving only when the user confirms credits and
   authorizes one synthetic check. Recheck the active account and checkout after verification,
   including when keeping a saved key. Ask separately before enabling project routing.
-  Check existing installations before credential access. Use local status for the final
-  setup summary. Distinguish key verification, installation and manual hook approval.
+  Recheck after the final Keychain read before each setup mutation. Roll back a new
+  default if the project key cannot be removed safely.
+  Before credential access, validate existing installations or run both mode preflights.
+  Share conflict checks with doctor. Offer only available modes and keep routing off by
+  default. Recheck before testing and saving. Report retained keys on late installation
+  failures. Use local status for the final setup summary. Distinguish key verification,
+  installation and manual hook approval.
 - `src/decision.ts` uses native fetch and GPT-6 Luna via Decisions. Validate named answers against
   the offered Sol/Astra and effort choices. Never silently substitute a profile.
 - `src/installation.ts` defines the generated files and manifest schema. During development,
@@ -47,6 +69,16 @@ subscription usage.
   If a separate Git directory is stageable, only Team history opt-out may use a private
   external temporary directory on the same filesystem. Preserve edited and reused settings
   on removal. Key scope and installation mode are independent.
+- `src/hooks.ts` validates project hook groups and detects duplicate router commands.
+  Match Codex hook discovery for JSON root fields, nullable options and MCP inputs.
+  Leave existing TOML alone. In Team mode append separate groups to shared JSON and
+  remove only the exact generated groups. Keep other commands, order and formatting
+  intact. Pin the router template in the manifest without storing user hook contents.
+  Personal mode must never edit or hide an existing hook file. Use a newly generated
+  local config for inline hooks when JSON already exists. If both files exist, explain
+  why Personal is unavailable. Warn that concurrent hooks cannot screen prompts before
+  Decisions starts. Warn in linked worktrees that Codex can load hooks from the main
+  checkout. Review hook discovery with offline `hooks/list` in disposable homes.
 - `src/project.ts` manages preflight, installation, status and removal. Require an explicit
   choice before reusing or resetting valid settings for the selected mode. Recheck the
   filesystem identities of the checkout, .git entry and Git directory, plus the saved
@@ -64,6 +96,10 @@ subscription usage.
   Decisions cost only for reported input tokens and show coverage. History toggles edit
   only the active history setting and preserve existing records. Recheck the preference
   after Decisions responds. Warn on history failures without discarding a validated route.
+- `src/stats.ts` formats terminal reports from the existing read-only snapshot. Keep
+  plain `stats` noninteractive and piped output JSON. In `stats --interactive`, reuse the
+  snapshot until refresh or a range change. Fit narrow terminals and distinguish
+  missing token counts from zero. Keep worker observations separate from selections.
 - `src/execution.ts` observes completed child sampling requests only when history and
   the optional asynchronous PostModelRequest hook are enabled. Keep the default hook
   unchanged. Toggle the hook and its manifest digest together. Store only a scoped
@@ -125,6 +161,14 @@ only. Verify actual model, effort and execution separately when testing integrat
   Freeze timing and results at coordinator completion. Bound any additional wait
   for delayed evidence and reject missing evidence without starting another turn.
   Label Standard rate estimates separately from actual quota and billing.
+- `tests/sessions.ts` separately compares matched three-turn chats with live first
+  selections. Check `--offline` first. Require explicit permission for 12 subscription
+  turns, up to one stronger worker per routed turn and six Decisions requests, plus
+  confirmed credits before `--workers --credits-checked`. Keep the Decisions credential
+  in the runner. Accept only the expected synthetic submission once per step through
+  the private socket. Check hint continuity and fresh child evidence. Reconcile
+  per-turn usage against cumulative totals and report Decisions estimates separately.
+  The only retry is fixed Astra Max for complexity. Preserve the fixed-route benchmark.
 - Run `bun run check` for type checking, Oxlint, Oxfmt check-only and offline tests. Verify
   packaging changes with `bun run build` for the standalone executable. Review changes to
   `scripts/` carefully. The source installer creates a checkout in `~/.local/share/codex-router`
@@ -132,8 +176,11 @@ only. Verify actual model, effort and execution separately when testing integrat
   there. Run `bun run package:macos` to prepare both architectures, the versioned download
   URLs and checksums in `dist/macos/`. Test the generated installer with `--local` and use
   mocked downloads in offline tests. See [release packaging](docs/reference.md#prepare-macos-release-assets).
-  Test installation, linking and unlinking with a temporary home and isolated PATH. Preserve
-  unrelated commands and shell startup files. The enable script only calls `init`.
+  Test installation, linking and unlinking with a temporary home and isolated PATH. Both
+  installers use `scripts/install-path.zsh`, embedded in the standalone release at packaging
+  time. Offer the PATH edit only in an interactive zsh environment when needed. Require
+  explicit consent, preserve command priority and existing startup file content, and skip
+  unsafe files. Never source the user's startup files. The enable script only calls `init`.
   Test credential flows with injected stores and requests. The piped `key` command overwrites
   the shared key without confirmation.
 - Before handoff, review the diff and untracked files, update affected docs and report checks,

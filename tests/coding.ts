@@ -207,8 +207,12 @@ export async function withGrader<T>(run: (path: string) => Promise<T>) {
   }
 }
 
-export function grade(path: string, task: CodingTask, answer: unknown) {
-  const cases = codingSpecs[task].cases;
+export function grade(
+  path: string,
+  task: CodingTask,
+  answer: unknown,
+  cases = codingSpecs[task].cases,
+) {
   const parsed = z
     .strictObject({
       body: z

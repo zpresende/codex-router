@@ -46,7 +46,7 @@ Report the result, evidence, tests and remaining issues. Report any blocker hone
 
 // Resolve the per-user shortcut in the invoking shell, even with a minimal PATH.
 export const routerCommand = '"$HOME/.local/bin/codex-router"';
-const submission = {
+export const routerHooks = {
   UserPromptSubmit: [
     {
       hooks: [
@@ -59,26 +59,32 @@ const submission = {
       ],
     },
   ],
-};
-export const hookFile = json({ hooks: submission });
-export const executionHookFile = json({
-  hooks: {
-    ...submission,
-    PostModelRequest: [
-      {
-        hooks: [{ type: "command", command: routerCommand + " observe", async: true, timeout: 5 }],
-      },
-    ],
-  },
-});
+  PostModelRequest: [
+    {
+      hooks: [{ type: "command", command: routerCommand + " observe", async: true, timeout: 5 }],
+    },
+  ],
+} as const;
+export const hookFile = json({ hooks: { UserPromptSubmit: routerHooks.UserPromptSubmit } });
+export const executionHookFile = json({ hooks: routerHooks });
+
+// Personal mode can leave even a tracked hooks.json alone when config.toml is free.
+function inlineGroup(event: keyof typeof routerHooks) {
+  const handler = routerHooks[event][0].hooks[0];
+  const fields = Object.entries(handler).map(([key, value]) => key + " = " + JSON.stringify(value));
+  return ["", `[[hooks.${event}]]`, `[[hooks.${event}.hooks]]`, ...fields, ""].join("\n");
+}
+export const inlineConfig = setup + inlineGroup("UserPromptSubmit");
+export const inlineExecutionConfig = inlineConfig + inlineGroup("PostModelRequest");
+export const inlineExecutionDigest = hash(inlineExecutionConfig);
 export const executionDigest = hash(executionHookFile);
 
-export function managedFiles(createConfig: boolean, mode: InstallMode) {
+export function managedFiles(createConfig: boolean, mode: InstallMode, inline = false) {
   const files = new Map<string, string>();
-  if (createConfig) files.set(config, setup);
+  if (createConfig) files.set(config, inline ? inlineConfig : setup);
   files.set(settingsName(mode), json(configSchema.parse({})));
   for (const w of workers) files.set(roleFile(w.name), workerFile(w));
-  files.set(hooks, hookFile);
+  if (!inline) files.set(hooks, hookFile);
   return files;
 }
 
@@ -92,6 +98,8 @@ export function ignoreRules(names: string[]) {
 const manifestSchema = z.lazy(() => {
   const files = z.strictObject({
     ...Object.fromEntries(workers.map((w) => [roleFile(w.name), z.literal(hash(workerFile(w)))])),
+  });
+  const standalone = files.extend({
     [config]: z.literal(hash(setup)).optional(),
     [hooks]: z.literal([hash(hookFile), executionDigest]),
   });
@@ -102,13 +110,20 @@ const manifestSchema = z.lazy(() => {
       mode: z.literal("team").default("team"),
       createdAgentsFile: z.boolean(),
       reusedSettings: z.literal(true).optional(),
-      files: files.extend({ [settings]: defaults }),
+      sharedHooks: z.literal(true).optional(),
+      files: standalone.extend({ [settings]: defaults }),
     }),
     z.strictObject({
       version: z.literal(1),
       mode: z.literal("personal"),
       reusedSettings: z.literal(true).optional(),
-      files: files.extend({ [personalSettings]: defaults }),
+      files: z.union([
+        standalone.extend({ [personalSettings]: defaults }),
+        files.extend({
+          [personalSettings]: defaults,
+          [config]: z.literal([hash(inlineConfig), inlineExecutionDigest]),
+        }),
+      ]),
     }),
   ]);
 });

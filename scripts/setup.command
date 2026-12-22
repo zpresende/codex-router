@@ -4,6 +4,7 @@ set -eu
 umask 077
 
 source_dir="${0:A:h:h}"
+source "$source_dir/scripts/install-path.zsh"
 parent="$HOME/.local/share"
 target="$parent/codex-router"
 bin_dir="$HOME/.local/bin"
@@ -53,10 +54,7 @@ create_shortcut() {
 
 report_shortcut() {
   print -r -- "Linked $shortcut to $router"
-  if (( ! ${path[(Ie)$bin_dir]} )); then
-    print -r -- 'Add this line to ~/.zshrc and open a new terminal to use codex-router by name.'
-    print -r -- 'export PATH="$HOME/.local/bin:$PATH"'
-  fi
+  router_next_steps "$on_path"
 }
 
 (( $# <= 1 )) || stop_install "Usage: zsh scripts/setup.command [--link | --unlink]"
@@ -75,6 +73,7 @@ if [[ "${1-}" == --unlink ]]; then
 fi
 
 # Check the user's actual PATH before adding installer-only tool locations.
+on_path=${path[(Ie)$bin_dir]}
 existing=$(whence -p codex-router || true)
 if [[ -n "$existing" && "$existing" != "$shortcut" && ! "$existing" -ef "$router" ]]; then
   stop_install "Another codex-router is on PATH at $existing. Resolve the conflict before installing."
@@ -123,7 +122,5 @@ check_target
 create_shortcut "$stage/dist/codex-router"
 mv "$stage" "$target"
 trap - EXIT
-report_shortcut
 echo "Ready at $target"
-echo "Run codex-router setup in your Git project to get started."
-echo "To set a default API key from any folder, run codex-router setup --shared."
+report_shortcut

@@ -177,7 +177,11 @@ export class CompletionError extends Error {
 
 // A read can hang even if no more lines arrive. Use one absolute deadline after
 // coordinator completion, including when unrelated notifications keep arriving.
-async function* trialLines(lines: AsyncIterable<string>, deadline: () => number | undefined) {
+async function* trialLines(
+  lines: AsyncIterable<string>,
+  deadline: () => number | undefined,
+  keepOpen: boolean,
+) {
   const stream = lines[Symbol.asyncIterator]();
   try {
     for (;;) {
@@ -206,7 +210,7 @@ async function* trialLines(lines: AsyncIterable<string>, deadline: () => number 
   } finally {
     // An async generator's return can queue behind a stalled next(). The server
     // owner closes readline and terminates the child even if that read never ends.
-    void stream.return?.().catch(() => {});
+    if (!keepOpen) void stream.return?.().catch(() => {});
   }
 }
 
@@ -227,16 +231,25 @@ function numericRequest(trial: Trial, includeFields: boolean) {
   };
 }
 
+// Only a session benchmark reuses the iterator and thread. App-server token totals
+// accumulate across submissions, while the observer measures individual requests.
+export type Conversation = {
+  thread?: string;
+  turns: Set<string>;
+  total?: z.infer<typeof usage>;
+};
+
 // Keep protocol verification separate from subprocess and credential handling so
 // offline tests can replay synthetic events without starting a worker.
 export async function runTrial(
-  trial: Trial | { task: CodingTask; grader: string },
+  trial: Trial | { task: CodingTask; grader: string; text?: string; cases?: [unknown, unknown][] },
   profile: string,
   cwd: string,
   lines: AsyncIterable<string>,
   send: SendRpc,
   observer?: TrialObserver,
   completionGraceMs = 2000,
+  chat?: Conversation,
 ) {
   const role = worker(profile);
   const instructions = z
@@ -246,27 +259,58 @@ export async function runTrial(
       developer_instructions: z.string().min(1),
     })
     .parse(Bun.TOML.parse(workerFile(role)));
-  send(
-    "initialize",
-    {
-      clientInfo: { name: "router_trials", title: "Router trials", version },
-      capabilities: { experimentalApi: true },
-    },
-    1,
-  );
-  let threadId: string | undefined, turnId: string | undefined, answer: unknown;
-  let nextResponse = 1;
+  if (!chat?.thread)
+    send(
+      "initialize",
+      {
+        clientInfo: { name: "router_trials", title: "Router trials", version },
+        capabilities: { experimentalApi: true },
+      },
+      1,
+    );
+  let threadId = chat?.thread,
+    turnId: string | undefined,
+    answer: unknown;
+  const rpc = 4 + (chat?.turns.size ?? 0);
+  let nextResponse = threadId ? rpc : 1;
   let tokens: z.infer<typeof usage> | undefined;
   let start = 0,
     commands = 0;
   let ended: number | undefined;
-  for await (const line of trialLines(lines, () =>
-    ended === undefined ? undefined : ended + completionGraceMs,
+  function submit() {
+    const request =
+      typeof trial === "string"
+        ? numericRequest(trial, Boolean(observer))
+        : codingRequest(trial.task);
+    start = performance.now();
+    send(
+      "turn/start",
+      {
+        threadId,
+        model: role.model,
+        effort: role.effort,
+        input: [
+          {
+            type: "text",
+            text: typeof trial === "string" ? request.text : (trial.text ?? request.text),
+            text_elements: [],
+          },
+        ],
+        outputSchema: request.outputSchema,
+      },
+      rpc,
+    );
+  }
+  if (threadId) submit();
+  for await (const line of trialLines(
+    lines,
+    () => (ended === undefined ? undefined : ended + completionGraceMs),
+    !!chat,
   )) {
     const m = message.parse(JSON.parse(line));
     if (m.error || (m.method && m.id !== undefined))
       throw Error("Unexpected RPC or approval request");
-    if (m.id !== undefined && (m.id !== nextResponse++ || m.id > 4))
+    if (m.id !== undefined && (m.id !== nextResponse++ || m.id > rpc))
       throw Error("Unexpected response order");
     if (m.id === 1) {
       send("initialized", {});
@@ -291,24 +335,11 @@ export async function runTrial(
       const session = started.parse(m.result);
       if (session.model !== role.model || session.reasoningEffort !== role.effort) throw Error();
       threadId = session.thread.id;
-      const request =
-        typeof trial === "string"
-          ? numericRequest(trial, Boolean(observer))
-          : codingRequest(trial.task);
-      start = performance.now();
-      send(
-        "turn/start",
-        {
-          threadId,
-          model: role.model,
-          effort: role.effort,
-          input: [{ type: "text", text: request.text, text_elements: [] }],
-          outputSchema: request.outputSchema,
-        },
-        4,
-      );
-    } else if (m.id === 4) {
-      turnId = z.object({ turn: z.object({ id: z.string() }) }).parse(m.result).turn.id;
+      if (chat) chat.thread = threadId;
+      submit();
+    } else if (m.id === rpc) {
+      turnId = z.object({ turn: z.object({ id: z.string().min(1) }) }).parse(m.result).turn.id;
+      if (chat?.turns.has(turnId)) throw Error("Duplicate turn");
     } else if (m.method === "model/rerouted") throw Error();
     else if (observer && m.method === "hook/completed") {
       z.object({ status: z.literal("completed") }).parse(m.params?.run);
@@ -356,7 +387,19 @@ export async function runTrial(
       }
     }
   }
-  if (ended === undefined || !tokens) throw Error("Missing execution evidence");
+  if (ended === undefined || !tokens || !turnId) throw Error("Missing execution evidence");
+  if (chat) {
+    chat.turns.add(turnId);
+    const previous = chat.total;
+    chat.total = tokens;
+    if (previous)
+      tokens = usage.parse({
+        inputTokens: tokens.inputTokens - previous.inputTokens,
+        cachedInputTokens: tokens.cachedInputTokens - previous.cachedInputTokens,
+        outputTokens: tokens.outputTokens - previous.outputTokens,
+        reasoningOutputTokens: tokens.reasoningOutputTokens - previous.reasoningOutputTokens,
+      });
+  }
   return {
     trial: typeof trial === "string" ? trial : trial.task,
     profile,
@@ -365,7 +408,9 @@ export async function runTrial(
     commands,
     turnMs: Math.round(ended - start),
     ...tokens,
-    ...(typeof trial === "string" ? score(trial, answer) : grade(trial.grader, trial.task, answer)),
+    ...(typeof trial === "string"
+      ? score(trial, answer)
+      : grade(trial.grader, trial.task, answer, trial.cases)),
   };
 }
 
@@ -398,6 +443,7 @@ export async function withServer<T>(
   { dir, home, cwd }: Project,
   features: "direct" | "observed" | "routed",
   run: (lines: AsyncIterableIterator<string>, send: SendRpc) => Promise<T>,
+  turns = 1,
 ) {
   const proc = spawn(
     "codex",
@@ -423,7 +469,10 @@ export async function withServer<T>(
     proc.once("error", () => resolve());
     proc.once("exit", () => resolve());
   });
-  const timer = setTimeout(() => proc.kill("SIGKILL"), features === "routed" ? 360000 : 180000);
+  const timer = setTimeout(
+    () => proc.kill("SIGKILL"),
+    turns * (features === "routed" ? 360000 : 180000),
+  );
   const lines = createInterface({ input: proc.stdout });
   const send = (method: string, params: object, id?: number) =>
     proc.stdin.write(JSON.stringify({ id, method, params }) + "\n");

@@ -1,16 +1,9 @@
-import {
-  chmodSync,
-  lstatSync,
-  mkdtempSync,
-  realpathSync,
-  renameSync,
-  rmSync,
-  writeFileSync,
-} from "node:fs";
-import { isAbsolute, join, resolve } from "node:path";
+import { chmodSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { z } from "zod";
 import { version } from "../package.json";
+import { inspectExecutable } from "./executable";
 import { RouterError } from "./decision";
 
 const releases = "https://github.com/zpresende/codex-router/releases";
@@ -60,33 +53,6 @@ function nativeArch() {
   throw new RouterError("Unsupported Mac architecture.");
 }
 
-function inspect(home: string, executable: string) {
-  if (!isAbsolute(home) || resolve(home) === "/")
-    throw new RouterError("Expected an absolute home directory.");
-  const bin = join(home, ".local/bin");
-  const dest = join(bin, "codex-router");
-  for (const dir of [join(home, ".local"), bin]) {
-    if (!lstatSync(dir, { throwIfNoEntry: false })?.isDirectory())
-      throw new RouterError("Expected ~/.local/bin without symbolic links.");
-  }
-  const stat = lstatSync(dest, { bigint: true, throwIfNoEntry: false });
-  const linked = stat?.isSymbolicLink() ?? false;
-  if (
-    !stat ||
-    (!linked && !stat.isFile()) ||
-    stat.nlink !== 1n ||
-    Number(stat.uid) !== process.getuid?.() ||
-    realpathSync(dest) !== realpathSync(executable)
-  )
-    throw new RouterError(
-      "Run the installed ~/.local/bin/codex-router. Check for conflicting commands or links.",
-    );
-  const mode = Number(stat.mode & 0o7777n);
-  if (!linked && (mode & 0o7000 || !(mode & 0o100)))
-    throw new RouterError("Check permissions on ~/.local/bin/codex-router before updating.");
-  return { bin, dest, linked, mode, identity: [stat.dev, stat.ino, stat.ctimeNs].join("/") };
-}
-
 type Options = {
   check?: boolean;
   useBinary?: boolean;
@@ -105,7 +71,7 @@ export function update(options: Options = {}) {
     arch = nativeArch(),
     get = download,
   } = options;
-  const original = inspect(home, executable);
+  const original = inspectExecutable(home, executable);
   const redirect = get(releases + "/latest").toString();
   const prefix = releases + "/tag/";
   const tag = stableTag.safeParse(redirect.slice(prefix.length));
@@ -152,7 +118,7 @@ export function update(options: Options = {}) {
   // Stage on the destination filesystem. Hooks see either the old CLI or the
   // fully verified new CLI, with no unlink window.
   function unchanged() {
-    if (inspect(home, executable).identity !== original.identity)
+    if (inspectExecutable(home, executable).identity !== original.identity)
       throw new RouterError(
         "The installed command changed during the update. Check it before retrying.",
       );

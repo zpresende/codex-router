@@ -48,8 +48,10 @@ done
 cd assets
 arm=$(shasum -a 256 < codex-router-darwin-arm64.gz)
 intel=$(shasum -a 256 < codex-router-darwin-x64.gz)
-sed -e "s/@VERSION@/$version/g" -e "s/@ARM64@/${arm%% *}/g" -e "s/@X64@/${intel%% *}/g" \
+sed -e "/^# @INSTALL_PATH@\$/r $root/scripts/install-path.zsh" \
+  -e "s/@VERSION@/$version/g" -e "s/@ARM64@/${arm%% *}/g" -e "s/@X64@/${intel%% *}/g" \
   "$root/scripts/install-macos.sh" > install.sh
+grep -q '^router_next_steps()' install.sh || { echo "Missing PATH helper." >&2; exit 1; }
 zsh -fn install.sh
 shasum -a 256 install.sh *.gz > SHA256SUMS
 shasum -a 256 -c SHA256SUMS

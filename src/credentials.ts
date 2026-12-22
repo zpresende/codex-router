@@ -2,10 +2,11 @@ import { existsSync, lstatSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { configSchema, decide, estimatedStandardUsd, RouterError, type Send } from "./decision";
-import { hash } from "./installation";
+import { hash, type InstallMode } from "./installation";
 import { ask, chooseSettings, terminal } from "./terminal";
 import {
   checkoutIdentity,
+  installationOptions,
   interactiveInstall,
   projectPaths,
   projectRoot,
@@ -227,7 +228,12 @@ const changedKey = "The saved key changed during setup. Run setup again.";
 
 // A newly created project key would take precedence over a verified default.
 // Check even when the user chose to keep a key and there are no edits.
-async function applyChanges(store: Store, { changes, key, source }: Selection, project?: string) {
+async function applyChanges(
+  store: Store,
+  { changes, key, source }: Selection,
+  project: string | undefined,
+  checkTarget: () => void,
+) {
   if (source === "shared" && project && !changes.some((change) => change.name === project)) {
     if ((await readKey(store, project)) !== null) throw new RouterError(changedKey);
   }
@@ -235,6 +241,7 @@ async function applyChanges(store: Store, { changes, key, source }: Selection, p
     const account = source === "project" && project ? project : shared;
     if (validate(await readKey(store, account), changedKey) !== key)
       throw new RouterError(changedKey);
+    checkTarget();
     return;
   }
 
@@ -247,6 +254,8 @@ async function applyChanges(store: Store, { changes, key, source }: Selection, p
         (await readKey(store, change.name)) !== change.before
       )
         throw new RouterError(changedKey);
+      // The final read may have waited for a Keychain approval dialog.
+      checkTarget();
       await writeKey(store, change.name, change.after);
       applied.push(change);
     }
@@ -265,7 +274,10 @@ async function applyChanges(store: Store, { changes, key, source }: Selection, p
   }
 }
 
-export async function configure({ root, env, store, ask, send }: SetupOptions) {
+export async function configure(
+  { root, env, store, ask, send }: SetupOptions,
+  recheck?: () => void,
+) {
   const project = root && !env ? projectAccount(root) : undefined;
   let selection: Selection;
   if (env) {
@@ -294,8 +306,14 @@ export async function configure({ root, env, store, ask, send }: SetupOptions) {
   ).toLowerCase();
   if (choice && choice !== "verify" && choice !== "skip") throw new RouterError(cancelled);
 
+  function checkTarget() {
+    recheck?.();
+    if (project && root && projectAccount(root) !== project)
+      throw new RouterError("The project changed during setup. Run setup again.");
+  }
   let verification: { latencyMs: number; inputTokens: number | null } | undefined;
   if (choice === "verify") {
+    checkTarget();
     const { latencyMs, inputTokens } = await decide(
       "What is 2 + 2?",
       configSchema.parse({}),
@@ -305,10 +323,9 @@ export async function configure({ root, env, store, ask, send }: SetupOptions) {
     );
     verification = { latencyMs, inputTokens };
   }
+  checkTarget();
   if (store && selection.source !== "DECISIONS_API_KEY") {
-    if (project && root && projectAccount(root) !== project)
-      throw new RouterError("The project changed during setup. Run setup again.");
-    await applyChanges(store, selection, project);
+    await applyChanges(store, selection, project, checkTarget);
   }
   return {
     source: selection.source,
@@ -342,17 +359,50 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
       write(paragraph("To use a key for just one project, run codex-router setup in its folder."));
     }
   }
-  write(muted(paragraph("Use ↑/↓ or type a shortcut. Return confirms. Ctrl+C cancels.")));
 
-  // Detect incomplete installs before any Keychain access or optional test.
-  // Check again after the user has finished choosing the key.
-  if (root) checkRouting(root);
-  const identity = root && checkoutIdentity(projectPaths(root));
+  let identity: string | undefined;
   function checkCheckout() {
     if (root && checkoutIdentity(projectPaths(root)) !== identity)
       throw new RouterError("The project changed during setup. Run setup again.");
   }
-  const result = await configure({ ...options, ask });
+  let initial: ReturnType<typeof inspectSetupProject>;
+  try {
+    identity = root && checkoutIdentity(projectPaths(root));
+    initial = inspectSetupProject(root);
+  } catch (error) {
+    throw setupProblem(error, "No API keys were read or changed.", true);
+  }
+  for (const note of initial?.hookNotice ?? []) write(paragraph(note));
+  if (initial?.conflict) {
+    write(paragraph(initial.conflict));
+    write(
+      paragraph(
+        initial.available.includes("personal")
+          ? "Personal mode is available. You can also leave routing off."
+          : "Only Team mode is available. It creates changes for Git. You can leave routing off.",
+      ),
+    );
+  }
+  write(muted(paragraph("Use ↑/↓ or type a shortcut. Return confirms. Ctrl+C cancels.")));
+  // A checkout can change while waiting for input, Keychain or the API.
+  function recheck() {
+    checkCheckout();
+    const latest = inspectSetupProject(root);
+    if (
+      latest?.current.mode !== initial?.current.mode ||
+      latest?.hookNotice.join() !== initial?.hookNotice.join() ||
+      latest?.available.join() !== initial?.available.join()
+    )
+      throw new RouterError("Routing options changed during setup.");
+    return latest;
+  }
+  const result = await configure({ ...options, ask }, () => {
+    try {
+      recheck();
+    } catch (error) {
+      throw setupProblem(error, "No API keys were changed.");
+    }
+  });
   // Key changes have already taken effect, even if the user cancels routing.
   if (result.saved || result.verification) write("");
   if (result.saved) write(success("API key saved in macOS Keychain."));
@@ -373,56 +423,90 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
     write(paragraph("Review actual API usage at https://platform.openai.com/usage"));
   }
   if (!root) return { setup: result, routing: "unchanged" as const };
-  checkCheckout();
-  const current = checkRouting(root);
-  if (current.installed) return { setup: result, routing: "existing" as const, project: current };
-  if (process.execPath === join(root, "dist/codex-router") || import.meta.dir === join(root, "src"))
-    return { setup: result, root, routing: "source" as const };
+  try {
+    const latest = recheck();
+    if (latest?.current.installed)
+      return { setup: result, routing: "existing" as const, project: latest.current };
+    if (!latest?.available.length) return { setup: result, root, routing: "source" as const };
+    const { available } = latest;
+    const choices: [string[], string][] = [[no, "Leave routing off"]];
+    const descriptions: string[] = [];
+    if (available.includes("personal")) {
+      choices.push([["p", "personal"], "Personal · This checkout only"]);
+      descriptions.push("Personal keeps routing files out of Git and leaves AGENTS.md unchanged.");
+    }
+    if (available.includes("team")) {
+      choices.push([["t", "team"], "Team · Review changes for Git"]);
+      descriptions.push("Team adds instructions to AGENTS.md and creates files you can commit.");
+    }
 
-  const answer = await ask(
-    "Personal keeps routing files out of Git and leaves AGENTS.md unchanged.\n" +
-      "Team adds instructions to AGENTS.md and creates files you can commit.\n" +
-      "Once approved in Codex, the hook sends your prompts and any project notes you configure to OpenAI Decisions.\n" +
-      "Would you like to enable routing in this project?",
-    "Project routing",
-    [
-      [no, "Leave routing off"],
-      [["p", "personal"], "Personal · This checkout only"],
-      [["t", "team"], "Team · Review changes for Git"],
-    ],
-  );
-  if (answer !== "p" && answer !== "t") return { setup: result, root, routing: "off" as const };
-  checkCheckout();
-  const installation = await interactiveInstall(
-    root,
-    answer === "p" ? "personal" : "team",
-    chooseSettings,
-  );
-  if (!installation) return { setup: result, root, routing: "cancelled" as const };
-  const installed = checkRouting(root);
-  if (
-    !installed.installed ||
-    installed.mode !== installation.mode ||
-    installed.root !== installation.root
-  )
-    throw new RouterError(
-      "Installation changed during setup. Run codex-router doctor in the project.",
+    const answer = await ask(
+      descriptions.join("\n") +
+        "\n" +
+        "Once approved in Codex, the hook sends your prompts and any project notes you configure to OpenAI Decisions.\n" +
+        "Would you like to enable routing in this project?",
+      "Project routing",
+      choices,
     );
-  return {
-    setup: result,
-    routing: "installed" as const,
-    project: { ...installation, ...installed },
-  };
+    if (answer !== "p" && answer !== "t")
+      return { setup: result, root, available, routing: "off" as const };
+    recheck();
+    const installation = await interactiveInstall(
+      root,
+      answer === "p" ? "personal" : "team",
+      chooseSettings,
+    );
+    if (!installation) return { setup: result, root, available, routing: "cancelled" as const };
+    const installed = status(root);
+    if (
+      !installed.installed ||
+      installed.mode !== installation.mode ||
+      installed.root !== installation.root
+    )
+      throw new RouterError("Installation changed during setup.");
+    return {
+      setup: result,
+      routing: "installed" as const,
+      project: { ...installation, ...installed },
+    };
+  } catch (error) {
+    const saved = result.saved
+      ? `The ${result.source === "project" ? "project" : "default"} key remains saved in Keychain.`
+      : "";
+    throw setupProblem(error, saved);
+  }
 }
 
-// Check the local installation without another credential lookup or API request.
-function checkRouting(root: string) {
-  try {
-    return status(root);
-  } catch (error) {
-    const reason = error instanceof RouterError ? error.message : "Could not check the project.";
-    throw new RouterError(`${reason} Run codex-router doctor in the project.`);
-  }
+function inspectSetupProject(root?: string) {
+  if (!root) return;
+  const current = status(root);
+  const source =
+    process.execPath === join(root, "dist/codex-router") || import.meta.dir === join(root, "src");
+  if (current.installed || source)
+    return {
+      current,
+      available: [] as InstallMode[],
+      conflict: undefined,
+      hookNotice: current.installed ? current.hookNotice : [],
+    };
+  const modes = installationOptions(root);
+  if (!modes.available.length)
+    throw new RouterError(modes.conflict ?? "Neither installation mode is available.");
+  return { current, ...modes };
+}
+
+function setupProblem(error: unknown, keyState: string, initial = false) {
+  const reason = error instanceof RouterError ? error.message : "Could not finish project setup.";
+  return new RouterError(
+    [
+      reason,
+      keyState,
+      "Run codex-router doctor to check this checkout.",
+      initial && "To manage only the default key, run codex-router setup --shared.",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
 }
 
 export function runSetup(target?: string) {
@@ -433,4 +517,50 @@ export function runSetup(target?: string) {
     store: macStore,
     send: fetch,
   });
+}
+
+// Address one saved item directly, even when invalid or shadowed by an override.
+// Only the deletion closure retains the original value across confirmation.
+export type RemovalStore = Pick<Store, "get" | "delete">;
+export async function prepareKeyRemoval(
+  root: string | undefined,
+  store: RemovalStore | undefined = macStore,
+) {
+  if (!store) throw new RouterError("Saved API keys require macOS Keychain.");
+  const identity = root && checkoutIdentity(projectPaths(root));
+  const account = root ? projectAccount(root) : shared;
+  const check = () => {
+    if (
+      root &&
+      (checkoutIdentity(projectPaths(root)) !== identity || projectAccount(root) !== account)
+    )
+      throw new RouterError("The checkout changed. Run key removal again.");
+  };
+  const read = async () => {
+    try {
+      return await store.get(account);
+    } catch {
+      throw new RouterError("Cannot read the saved key. Check macOS Keychain access.");
+    }
+  };
+  const previous = await read();
+  check();
+  if (previous === null) return;
+  const verify = async () => {
+    if ((await read()) !== previous)
+      throw new RouterError("The saved key changed. Run key removal again.");
+    check();
+  };
+  const forget = async (recheck: () => void) => {
+    await verify();
+    recheck();
+    try {
+      if (!(await store.delete(account))) throw Error();
+    } catch {
+      throw new RouterError("Could not remove the saved key. Check macOS Keychain access.");
+    }
+    if ((await read()) !== null)
+      throw new RouterError("A key is still saved. Check macOS Keychain.");
+  };
+  return { verify, forget };
 }

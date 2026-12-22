@@ -22,6 +22,14 @@ import { join, dirname, isAbsolute, relative, resolve } from "node:path";
 import { z } from "zod";
 import { configSchema, RouterError, worker, workers, type RoutingConfig } from "./decision";
 import {
+  checkInlineHooks,
+  checkJsonHooks,
+  hasOrphanHook,
+  addSubmission,
+  changeObserver,
+  withoutRouterHooks,
+} from "./hooks";
+import {
   agents,
   config,
   guidance,
@@ -29,6 +37,9 @@ import {
   hookFile,
   executionHookFile,
   executionDigest,
+  inlineConfig,
+  inlineExecutionConfig,
+  inlineExecutionDigest,
   hooks,
   ignoreRules,
   type InstallMode,
@@ -47,12 +58,35 @@ import {
 export { guidance } from "./installation";
 
 // Ask Git once per submission. Linked worktrees have their own metadata directory.
-function findProject(path: string) {
+export function findProject(path: string) {
+  const cwd = realpathSync(path);
   const result = Bun.spawnSync(["git", "rev-parse", "--show-toplevel", "--absolute-git-dir"], {
-    cwd: realpathSync(path),
+    cwd,
+    env: { ...process.env, LC_ALL: "C" },
     stderr: "pipe",
   });
-  if (result.exitCode !== 0) return undefined;
+  if (result.exitCode !== 0) {
+    // Git uses exit 128 both outside repositories and for broken checkouts.
+    // Even its ordinary "not a repository" error can mean damaged metadata.
+    if (
+      result.exitCode === 128 &&
+      result.stderr
+        .toString()
+        .startsWith("fatal: not a git repository (or any of the parent directories): .git")
+    ) {
+      for (let dir = cwd; ; dir = dirname(dir)) {
+        if (
+          lstatSync(join(dir, ".git"), { throwIfNoEntry: false }) ||
+          lstatSync(join(dir, manifest), { throwIfNoEntry: false })
+        )
+          break;
+        if (dir === dirname(dir)) return undefined;
+      }
+    }
+    throw new RouterError(
+      "Cannot verify the Git checkout. Check .git and run git status before retrying.",
+    );
+  }
   const [root, gitDir, ...extra] = result.stdout.toString().replace(/\n$/, "").split("\n");
   if (!root || !gitDir || extra.length || !isAbsolute(root) || !isAbsolute(gitDir))
     throw new RouterError("Cannot identify the Git checkout and its metadata directory.");
@@ -250,7 +284,7 @@ const projectSchema = z.object({
     .object({ hooks: z.boolean().optional(), multi_agent: z.boolean().optional() })
     .optional(),
   project_doc_max_bytes: z.int().nonnegative().optional(),
-  hooks: z.object({ UserPromptSubmit: z.unknown().optional() }).optional(),
+  hooks: z.unknown().optional(),
   agents: z.looseObject({ enabled: z.boolean().optional() }).optional(),
 });
 
@@ -295,7 +329,12 @@ function checkAgentNames(root: string) {
   }
 }
 
-function checkCompatibility(root: string, prior: string | null, instructions: string) {
+function checkCompatibility(
+  root: string,
+  prior: string | null,
+  instructions: string,
+  inline = false,
+) {
   if (read(root, "AGENTS.override.md") !== null)
     throw new RouterError("Resolve the existing AGENTS.override.md before routing.");
   let parsed: z.infer<typeof projectSchema>;
@@ -308,8 +347,9 @@ function checkCompatibility(root: string, prior: string | null, instructions: st
     if (parsed.features?.[feature] === false)
       throw new RouterError(`Routing requires features.${feature}. Check .codex/config.toml.`);
   }
-  if (parsed.hooks?.UserPromptSubmit !== undefined || parsed.agents?.enabled === false)
-    throw new RouterError("Project hooks or disabled agents conflict with automatic routing.");
+  const promptHook = !inline && checkInlineHooks(parsed.hooks);
+  if (parsed.agents?.enabled === false)
+    throw new RouterError("Routing requires agents.enabled. Check .codex/config.toml.");
   if (workers.some((w) => Object.hasOwn(parsed.agents ?? {}, w.name)))
     throw new RouterError("Conflicting router agent name in .codex/config.toml.");
   checkAgentNames(root);
@@ -318,7 +358,11 @@ function checkCompatibility(root: string, prior: string | null, instructions: st
     throw new RouterError(
       `AGENTS.md with routing exceeds the ${limit}-byte project instruction limit.`,
     );
-  return parsed.model === "gpt-6.2-sol" && parsed.model_reasoning_effort === "low";
+  return {
+    solLow: parsed.model === "gpt-6.2-sol" && parsed.model_reasoning_effort === "low",
+    promptHook,
+    hasInline: !inline && parsed.hooks !== undefined,
+  };
 }
 
 const hasMarker = (text: string) => /codex-router:(start|end)/.test(text);
@@ -398,9 +442,18 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
   const prior = read(root, config);
   const personal = mode === "personal";
   const instructions = personal ? "" : existing === null ? guidance + "\n" : existing + prefix;
-  checkCompatibility(root, prior, instructions);
+  const projectConfig = checkCompatibility(root, prior, instructions);
   checkShortcut();
-  const files = managedFiles(prior === null, mode);
+  const original = read(root, hooks);
+  const existingPrompt = checkJsonHooks(original);
+  const inline = personal && original !== null;
+  if (inline && prior !== null)
+    throw new RouterError(
+      "Both .codex/hooks.json and .codex/config.toml exist. Personal mode leaves both files untouched.",
+    );
+  const shared = !personal && original !== null;
+  const hookNotice = hookNotes(project, projectConfig, existingPrompt, inline, shared);
+  const files = managedFiles(prior === null, mode, inline);
   const key = settingsName(mode);
   const saved = read(fileRoot(project, key), key);
   const previous = saved === null ? undefined : parseSettings(saved, key);
@@ -410,9 +463,11 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
   for (const [name, content] of files) {
     if (name === key) {
       edits.push([name, saved, action === "reset" ? content : (saved ?? content)]);
+    } else if (name === hooks) {
+      edits.push([name, original, original === null ? content : addSubmission(original)]);
     } else {
       if (read(fileRoot(project, name), name) !== null)
-        throw new RouterError(`Existing ${name} would be overwritten. No files changed.`);
+        throw new RouterError(`Existing ${name} would be overwritten. No project files changed.`);
       edits.push([name, null, content]);
     }
   }
@@ -420,6 +475,7 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
   const info = {
     version: 1,
     ...(personal ? { mode } : { createdAgentsFile: existing === null }),
+    ...(shared && { sharedHooks: true }),
     ...(action === "reuse" && { reusedSettings: true }),
     files: Object.fromEntries([...files].map(([n, s]) => [n, hash(s)])),
   };
@@ -450,6 +506,7 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
     mode,
     edits,
     createConfig: prior === null,
+    hookNotice,
     names,
     ignored,
     saved,
@@ -460,7 +517,24 @@ function planInstall(target: string, mode: InstallMode, action?: SettingsAction)
 }
 
 export function preflight(target: string, mode: InstallMode = "team", action?: SettingsAction) {
-  const { project, edits, ignored, saved } = planInstall(target, mode, action);
+  const { project, edits, ignored, saved, hookNotice } = planInstall(target, mode, action);
+  // Check existing parents without creating directories or probe files.
+  const checkedDirs = new Set<string>();
+  for (const [name, before, after] of edits) {
+    if (before === after) continue;
+    const base = fileRoot(project, name);
+    let dir = dirname(join(base, name));
+    while (dir !== base && !existsSync(dir)) dir = dirname(dir);
+    if (checkedDirs.has(dir)) continue;
+    try {
+      accessSync(dir, constants.W_OK | constants.X_OK);
+    } catch {
+      throw new RouterError(
+        `Cannot write ${name}. Check directory permissions or use a writable checkout.`,
+      );
+    }
+    checkedDirs.add(dir);
+  }
   const files = edits
     .filter(([, before, after]) => before !== after)
     .map(([name]) =>
@@ -470,10 +544,37 @@ export function preflight(target: string, mode: InstallMode = "team", action?: S
     root: project.root,
     mode,
     canInstall: true,
+    hookNotice,
     files,
     ignoredTeamFiles: ignored,
     settingsAction: saved === null ? undefined : (action ?? ("choose" as const)),
   };
+}
+
+// For uninstalled checkouts only. Keep the plan and any prior settings private.
+export function installationOptions(root: string) {
+  const available: InstallMode[] = [];
+  const hookNotices = new Set<string>();
+  function check(mode: InstallMode) {
+    try {
+      const { hookNotice } = preflight(root, mode);
+      for (const note of hookNotice) hookNotices.add(note);
+      available.push(mode);
+    } catch (error) {
+      return error instanceof RouterError
+        ? error.message
+        : "Cannot check project files. Review permissions and Git access.";
+    }
+  }
+  const personal = check("personal");
+  const team = check("team");
+  const conflict =
+    personal === team
+      ? personal
+      : [personal && `Personal unavailable. ${personal}`, team && `Team unavailable. ${team}`]
+          .filter(Boolean)
+          .join(" ");
+  return { available, conflict, hookNotice: [...hookNotices] };
 }
 
 function commitInstall(plan: ReturnType<typeof planInstall>) {
@@ -483,7 +584,16 @@ function commitInstall(plan: ReturnType<typeof planInstall>) {
       `Existing ${mode} settings found. Run init in a terminal, add --reuse-settings to keep them, or add --reset-settings to back them up and start fresh.`,
     );
   const { root } = project;
-  apply(project, edits, mode === "personal" ? () => checkIgnored(root, names) : undefined);
+  apply(project, edits, () => {
+    if (mode === "personal") checkIgnored(root, names);
+    const current = installationInfo(root);
+    if (!current) throw new RouterError("Missing installation manifest.");
+    const checkedConfig = checkProjectConfig(root, current, checkInstructions(root, current));
+    const prompt = checkHook(root, current);
+    const notes = hookAdvice(project, checkedConfig, prompt, current);
+    if (notes.join() !== plan.hookNotice.join())
+      throw new RouterError("Project hooks changed. Run setup or init again.");
+  });
   return {
     root,
     mode,
@@ -492,10 +602,11 @@ function commitInstall(plan: ReturnType<typeof planInstall>) {
     backupPath,
     ignoredTeamFiles: ignored,
     workers: workers.length,
+    hookNotice: plan.hookNotice,
     coordinator: createConfig
       ? "Sol Low default"
       : "Existing config preserved. Select Sol Low in Codex.",
-    next: "Review the project hook in /hooks or Settings > Hooks. Start a new chat.",
+    next: "Run codex-router verify in the project to check hook approval and your first routed prompt.",
   };
 }
 
@@ -519,12 +630,16 @@ export async function interactiveInstall(
   });
   if (!action) return;
   const next = planInstall(target, mode, action);
-  if (checkoutIdentity(next.project) !== identity || next.saved !== plan.saved)
+  if (
+    checkoutIdentity(next.project) !== identity ||
+    next.saved !== plan.saved ||
+    next.hookNotice.join() !== plan.hookNotice.join()
+  )
     throw new RouterError("The checkout or settings changed. Run setup or init again.");
   return commitInstall(next);
 }
 
-export function remove(target: string) {
+function removalPlan(target: string) {
   const project = projectPaths(target);
   const { root } = project;
   if (root !== realpathSync(target)) throw new RouterError("Run remove at the repository root.");
@@ -535,6 +650,12 @@ export function remove(target: string) {
   let retainedEditedSettings = false;
   for (const [name, digest] of Object.entries(info.files)) {
     const content = read(fileRoot(project, name), name);
+    if (name === hooks && sharesJson(info)) {
+      if (content === null)
+        throw new RouterError("Missing shared .codex/hooks.json. Restore it before removing.");
+      edits.push([name, content, withoutRouterHooks(content, observesExecution(info)).base]);
+      continue;
+    }
     const changed = content !== null && hash(content) !== digest;
     if (content !== null && name === settingsName(info.mode) && (info.reusedSettings || changed)) {
       retainedEditedSettings = true;
@@ -560,13 +681,32 @@ export function remove(target: string) {
     const after = withoutGuidance(before, info.createdAgentsFile);
     edits.push([agents, before, info.createdAgentsFile && !after ? null : after]);
   }
-  apply(project, edits);
   return {
-    removed: true,
+    project,
+    edits,
     mode: info.mode,
     retainedEditedSettings,
     settingsPath: settingsPath(project, info.mode),
   };
+}
+
+// Rebuild the plan after interactive confirmation, including the Git index checks.
+// Keep file contents and notes out of the preview and the command result.
+export function previewRemoval(target: string) {
+  const { edits, mode, retainedEditedSettings, settingsPath } = removalPlan(target);
+  return {
+    mode,
+    retainedSettings: retainedEditedSettings ? settingsPath : undefined,
+    revision: hash(JSON.stringify(edits)),
+  };
+}
+
+export function remove(target: string, revision?: string) {
+  const { project, edits, ...result } = removalPlan(target);
+  if (revision !== undefined && hash(JSON.stringify(edits)) !== revision)
+    throw new RouterError("The project files changed. Run uninstall again.");
+  apply(project, edits);
+  return { removed: true, ...result };
 }
 
 function parseSettings(data: string | null, name: string) {
@@ -654,7 +794,7 @@ export function routingConfig(
     throw new RouterError(
       "Router is not installed. Run codex-router status and review the project hook.",
     );
-  const cfg = installedConfig(project, parseManifest(raw));
+  const { cfg } = installedConfig(project, parseManifest(raw));
   const paths = Object.keys(cfg.directoryContexts);
   if (!paths.length) return cfg;
   const dir = relative(realpathSync(root), realpathSync(cwd));
@@ -696,19 +836,82 @@ export function checkProjectConfig(root: string, info: Installation, instruction
   const prior = read(root, config);
   if (info.files[config] && (prior === null || hash(prior) !== info.files[config]))
     throw new RouterError("Missing or edited managed .codex/config.toml.");
-  return checkCompatibility(root, prior, instructions);
+  return checkCompatibility(root, prior, instructions, usesInline(info));
+}
+
+function usesInline(info: Installation) {
+  return !(hooks in info.files);
+}
+function sharesJson(info: Installation) {
+  return info.mode === "team" && info.sharedHooks === true;
+}
+
+export function hookAdvice(
+  project: ProjectPaths,
+  projectConfig: ReturnType<typeof checkCompatibility>,
+  prompt: boolean,
+  info: Installation,
+) {
+  return hookNotes(project, projectConfig, prompt, usesInline(info), sharesJson(info));
+}
+function hookNotes(
+  project: ProjectPaths,
+  projectConfig: ReturnType<typeof checkCompatibility>,
+  prompt: boolean,
+  inline: boolean,
+  shared: boolean,
+) {
+  const notes: string[] = [];
+  // A separate Git directory alone does not make this a linked worktree.
+  if (existsSync(join(project.gitDir, "commondir")))
+    notes.push(
+      "Linked worktree. Codex may load hooks from the main checkout and skip local hooks. Check the source paths in /hooks before sending prompts.",
+    );
+  if (shared)
+    notes.push("Team mode shares .codex/hooks.json. Review the added router group in Git.");
+  if (inline)
+    notes.push(
+      "Personal mode keeps hooks.json intact and puts router hooks in a new local .codex/config.toml.",
+    );
+  if (inline || projectConfig.hasInline)
+    notes.push(
+      "Codex may warn that it loads hooks from both project files. Review both in /hooks.",
+    );
+  if (prompt || projectConfig.promptHook)
+    notes.push(
+      "Prompt hooks run concurrently. Even if another hook blocks a prompt, Decisions may already have received it and used API credits.",
+    );
+  return notes;
 }
 
 export function observesExecution(info: Installation) {
-  return info.files[hooks] === executionDigest;
+  return hooks in info.files
+    ? info.files[hooks] === executionDigest
+    : info.files[config] === inlineExecutionDigest;
+}
+
+function template(inline: boolean, execution: boolean) {
+  if (inline) return execution ? inlineExecutionConfig : inlineConfig;
+  return execution ? executionHookFile : hookFile;
 }
 
 export function checkHook(root: string, info: Installation) {
-  const expected = observesExecution(info) ? executionHookFile : hookFile;
-  if (read(root, hooks) !== expected)
+  const execution = observesExecution(info);
+  const raw = read(root, hooks);
+  if (usesInline(info)) {
+    if (read(root, config) !== template(true, execution))
+      throw new RouterError("Missing or edited router hooks in .codex/config.toml.");
+    return checkJsonHooks(raw);
+  }
+  if (sharesJson(info)) {
+    if (raw === null) throw new RouterError("Missing .codex/hooks.json.");
+    return withoutRouterHooks(raw, execution).prompt;
+  }
+  if (raw !== template(false, execution))
     throw new RouterError(
       "Missing or inconsistent UserPromptSubmit or execution hook in .codex/hooks.json.",
     );
+  return false;
 }
 
 export function setExecution(target: string, enabled: boolean) {
@@ -723,32 +926,34 @@ export function setExecution(target: string, enabled: boolean) {
   if (changed) {
     const raw = read(project.root, manifest);
     if (!raw) throw new RouterError("Missing installation manifest.");
-    const before = initial.execution ? executionHookFile : hookFile;
-    const after = enabled ? executionHookFile : hookFile;
+    const info = parseManifest(raw);
+    const inline = usesInline(info);
+    const before = template(inline, initial.execution);
+    const after = template(inline, enabled);
+    const edit: Edit = [inline ? config : hooks, before, after];
+    if (sharesJson(info)) {
+      const current = read(project.root, hooks);
+      if (current === null) throw new RouterError("Missing .codex/hooks.json.");
+      edit[1] = current;
+      edit[2] = changeObserver(current, enabled);
+    }
     // Replace just the known digest, preserving the original manifest formatting.
     const updated = raw.replace(hash(before), hash(after));
     if (
-      observesExecution(parseManifest(raw)) !== initial.execution ||
+      observesExecution(info) !== initial.execution ||
       observesExecution(parseManifest(updated)) !== enabled
     )
       throw new RouterError("Cannot safely update the router manifest.");
-    apply(
-      project,
-      [
-        [hooks, before, after],
-        [manifest, raw, updated],
-      ],
-      () => {
-        const current = projectStatus(project);
-        if (
-          !current.installed ||
-          current.mode !== initial.mode ||
-          current.execution !== enabled ||
-          (enabled && !current.history)
-        )
-          throw new RouterError("Installation changed while configuring execution tracking.");
-      },
-    );
+    apply(project, [edit, [manifest, raw, updated]], () => {
+      const current = projectStatus(project);
+      if (
+        !current.installed ||
+        current.mode !== initial.mode ||
+        current.execution !== enabled ||
+        (enabled && !current.history)
+      )
+        throw new RouterError("Installation changed while configuring execution tracking.");
+    });
   }
   return { execution: enabled, changed, mode: initial.mode };
 }
@@ -757,11 +962,11 @@ export function setExecution(target: string, enabled: boolean) {
 function installedConfig(project: ProjectPaths, info: Installation) {
   const { root } = project;
   const cfg = configuration(project, info.mode);
-  checkProjectConfig(root, info, checkInstructions(root, info));
+  const projectConfig = checkProjectConfig(root, info, checkInstructions(root, info));
   for (const w of workers) checkWorker(root, w.name);
-  checkHook(root, info);
+  const prompt = checkHook(root, info);
   checkShortcut();
-  return { ...cfg, mode: info.mode };
+  return { cfg: { ...cfg, mode: info.mode }, projectConfig, prompt };
 }
 
 export function installationInfo(root: string) {
@@ -770,7 +975,7 @@ export function installationInfo(root: string) {
     if (
       hasMarker(read(root, agents) ?? "") ||
       workers.some((w) => read(root, roleFile(w.name)) !== null) ||
-      [hookFile, executionHookFile].includes(read(root, hooks) ?? "")
+      hasOrphanHook(read(root, hooks), read(root, config))
     )
       throw new RouterError(
         "Router files found without .codex/router-install.json. Restore the original manifest.",
@@ -798,7 +1003,7 @@ function projectStatus(project: ProjectPaths) {
   const { root } = project;
   const info = installationInfo(root);
   if (!info) return { root, installed: false as const };
-  const cfg = installedConfig(project, info);
+  const { cfg, projectConfig, prompt } = installedConfig(project, info);
   return {
     root,
     mode: cfg.mode,
@@ -813,6 +1018,8 @@ function projectStatus(project: ProjectPaths) {
     followUps: cfg.followUps,
     directoryContexts: Object.keys(cfg.directoryContexts).length,
     contextConfigured: Boolean(cfg.context),
+    hookPath: usesInline(info) ? config : hooks,
     hookTrust: "Check /hooks in Codex",
+    hookNotice: hookAdvice(project, projectConfig, prompt, info),
   };
 }

@@ -3,6 +3,8 @@
 set -eu
 umask 077
 
+# @INSTALL_PATH@
+
 fail() {
   print -ru2 -- "Codex Router: $1"
   exit 1
@@ -91,13 +93,7 @@ install_router() {
   /bin/link "$stage/codex-router" "$dest" || fail "Could not install at $dest."
 
   print -r -- "Installed Codex Router $version at $dest"
-  if (( ! on_path )); then
-    print -r -- 'Add this line to ~/.zshrc and open a new terminal to use codex-router by name.'
-    print -r -- 'export PATH="$HOME/.local/bin:$PATH"'
-    print -r -- 'Or run ~/.local/bin/codex-router setup in your Git project now.'
-  else
-    print -r -- 'Run codex-router setup in your Git project to get started.'
-  fi
+  router_next_steps "$on_path"
 }
 
 (( $# <= 1 )) || fail "Usage: zsh -f install.sh [--local | --upgrade-1.1.0]"

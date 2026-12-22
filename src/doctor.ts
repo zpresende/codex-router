@@ -13,6 +13,8 @@ import {
   configuration,
   disabledUserFeatures,
   installationInfo,
+  hookAdvice,
+  installationOptions,
   observesExecution,
   projectPaths,
   verifyShortcut,
@@ -71,7 +73,7 @@ export async function doctor(target: string, options: Options = {}) {
         "path",
         "warn",
         "codex-router is missing from PATH.",
-        'Add export PATH="$HOME/.local/bin:$PATH" to ~/.zshrc and open a new terminal.',
+        'In zsh or bash, run export PATH="$PATH:$HOME/.local/bin" now. Add it to your shell settings for future terminals.',
       );
     else {
       try {
@@ -133,18 +135,38 @@ export async function doctor(target: string, options: Options = {}) {
 
   if (project) {
     const { root, gitDir } = project;
-    const info = inspect(
-      "installation",
-      () => {
-        const found = installationInfo(root);
-        if (!found)
-          throw new RouterError(
-            "Routing is not installed. To enable it, run codex-router setup in this project.",
-          );
-        return found;
-      },
-      (value) => (value.mode === "personal" ? "Personal installation." : "Team installation."),
-    );
+    let info: ReturnType<typeof installationInfo>;
+    try {
+      info = installationInfo(root);
+      if (info) {
+        report(
+          "installation",
+          "pass",
+          info.mode === "personal" ? "Personal installation." : "Team installation.",
+        );
+      } else {
+        const { available, conflict, hookNotice } = installationOptions(root);
+        const fix =
+          available.length === 2
+            ? "Run codex-router setup in this project to enable routing."
+            : available.length
+              ? `Run codex-router setup to enable ${available.includes("personal") ? "Personal" : "Team"} mode.`
+              : "Resolve the conflict or choose another checkout before running setup.";
+        report(
+          "installation",
+          "fail",
+          ["Routing is not installed.", conflict, ...hookNotice].filter(Boolean).join(" "),
+          fix,
+        );
+      }
+    } catch (error) {
+      report(
+        "installation",
+        "fail",
+        error instanceof RouterError ? error.message : "Could not read the installation manifest.",
+        "Check .codex/router-install.json and restore the original managed files from a trusted copy.",
+      );
+    }
     if (info) {
       mode = info.mode;
       const cfg = inspect(
@@ -162,27 +184,31 @@ export async function doctor(target: string, options: Options = {}) {
           : "Coordinator instructions present in AGENTS.md.",
         "Restore the generated rules from a trusted copy. Preserve unrelated edits.",
       );
-      const solLow = inspect(
+      const projectConfig = inspect(
         "config",
         () => checkProjectConfig(root, info, instructions ?? ""),
         "Project configuration supports hooks and workers.",
         "Check .codex/config.toml, project overrides and conflicting agents.",
       );
-      if (solLow === false)
+      if (projectConfig?.solLow === false)
         report(
           "coordinator",
           "warn",
           "Project configuration does not specify Sol Low.",
           "Check the coordinator in Codex. Existing preferences take precedence.",
         );
-      inspect(
+      const prompt = inspect(
         "hook",
         () => checkHook(root, info),
         observesExecution(info)
           ? "Submission and execution hooks match the installed CLI. Review both in /hooks."
           : "Submission hook matches the installed CLI.",
-        "Review .codex/hooks.json and restore the managed hook.",
+        "Review .codex/hooks.json and .codex/config.toml. Restore only the router entries.",
       );
+      if (projectConfig && prompt !== undefined) {
+        const notes = hookAdvice(project, projectConfig, prompt, info);
+        if (notes.length) report("existingHooks", "warn", notes.join(" "));
+      }
       inspect(
         "workers",
         () => {

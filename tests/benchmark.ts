@@ -66,7 +66,7 @@ async function response(lines: Lines, expected: number) {
 }
 
 // Only approve the exact, freshly generated commands inside this disposable home.
-async function configure(project: Project, routed: boolean) {
+export async function configureBenchmark(project: Project, routed: boolean, automatic?: string) {
   const { dir, home, cwd } = project;
   const bin = join(dir, ".local/bin");
   mkdirSync(bin, { recursive: true });
@@ -94,15 +94,19 @@ async function configure(project: Project, routed: boolean) {
   const expected = new Map([[observer, diagnostic]]);
   if (routed) {
     install(cwd);
-    const route = await hook(
-      JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "Synthetic benchmark", cwd }),
-      async () => ({ ...selected, confidence: {}, inputTokens: null, latencyMs: 0 }),
-    );
-    if (!route.hookSpecificOutput) throw Error();
-    // Replay the real hook instructions. The executable has no credentials or network path.
-    writeFileSync(
-      join(bin, "codex-router"),
-      `#!/bin/sh
+    if (automatic) {
+      writeFileSync(join(cwd, ".codex/router.json"), JSON.stringify({ followUps: true }));
+      writeFileSync(join(bin, "codex-router"), automatic, { mode: 0o700 });
+    } else {
+      const route = await hook(
+        JSON.stringify({ hook_event_name: "UserPromptSubmit", prompt: "Synthetic benchmark", cwd }),
+        async () => ({ ...selected, confidence: {}, inputTokens: null, latencyMs: 0 }),
+      );
+      if (!route.hookSpecificOutput) throw Error();
+      // Replay the real hook instructions. The executable has no credentials or network path.
+      writeFileSync(
+        join(bin, "codex-router"),
+        `#!/bin/sh
 case "$*" in
   hook) cat <<'END'
 ${JSON.stringify(route)}
@@ -112,8 +116,9 @@ END
   *) exit 1 ;;
 esac
 `,
-      { mode: 0o700 },
-    );
+        { mode: 0o700 },
+      );
+    }
     expected.set(join(cwd, hooks), routerCommand + " hook");
     writeFileSync(config, `[projects.${JSON.stringify(cwd)}]\ntrust_level = "trusted"\n`);
   }
@@ -159,7 +164,7 @@ esac
   });
 }
 
-const participant = tokens
+export const participant = tokens
   .extend({ profile: id, requests: z.int().positive() })
   .refine((p) => validCounts(p) && p.inputTokens > 0 && p.outputTokens > 0);
 type Participant = z.infer<typeof participant>;
@@ -208,7 +213,7 @@ function standardCredits(p: Participant) {
 }
 
 type Run = z.infer<typeof resultSchema>;
-function compare(runs: Run[]) {
+export function compare(runs: Run[]) {
   function summary(arm: Arm) {
     const turns = runs.filter((t) => t.arm === arm);
     const all = turns.flatMap((t) => t.participants);
@@ -220,7 +225,7 @@ function compare(runs: Run[]) {
       retries: turns.reduce((n, t) => n + t.retries, 0),
       meanTurnMs: turns.reduce((n, t) => n + t.turnMs, 0) / turns.length,
       meanStandardCredits: credits(all) / turns.length,
-      coordinatorCredits: credits(all.filter((p) => p.profile === coordinator.name)),
+      coordinatorCredits: arm === "routed" ? credits(turns.map((t) => t.participants[0]!)) : 0,
       retryCredits: credits(turns.flatMap((t) => t.participants.slice(2))),
       ...sum(all),
     };
@@ -269,7 +274,12 @@ const waitResult = z.object({
   agentsStates: z.record(id, z.object({ status: id })),
 });
 
-export function evidence(arm: Arm) {
+export function evidence(
+  arm: Arm,
+  automatic?: () => typeof selected,
+  previous?: { requests: Set<string>; children: Set<string> },
+) {
+  const stronger = automatic ? worker("routed_astra_max") : escalation;
   const routed = arm === "routed";
   const threads = new Map<string, typeof baseline>();
   const completed = new Set<string>();
@@ -311,20 +321,21 @@ export function evidence(arm: Arm) {
       if (
         item.type === "commandExecution" &&
         typeof item.command === "string" &&
-        item.command.includes(retry)
+        item.command.includes(automatic ? "retry " + automatic().name + " complexity" : retry)
       ) {
         if (
           item.exitCode !== 0 ||
           !routed ||
           completed.size !== 1 ||
           retries ||
+          (automatic && automatic().name === stronger.name) ||
           typeof item.aggregatedOutput !== "string"
         )
           throw Error();
         z.strictObject({
-          name: z.literal(escalation.name),
-          model: z.literal(escalation.model),
-          effort: z.literal(escalation.effort),
+          name: z.literal(stronger.name),
+          model: z.literal(stronger.model),
+          effort: z.literal(stronger.effort),
         }).parse(JSON.parse(item.aggregatedOutput));
         retries++;
       }
@@ -345,7 +356,7 @@ export function evidence(arm: Arm) {
         else throw new CompletionError("conflict");
         return;
       }
-      const role = threads.size === 0 ? selected : escalation;
+      const role = threads.size === 0 ? (automatic ? automatic() : selected) : stronger;
       if (
         !routed ||
         threads.size !== retries ||
@@ -360,6 +371,8 @@ export function evidence(arm: Arm) {
   function collect(raw: unknown, reported: Usage) {
     const rows = z.array(row).parse(raw);
     if (
+      rows.some((r) => previous?.requests.has(r.request)) ||
+      [...threads.keys()].some((child) => previous?.children.has(child)) ||
       new Set(rows.map((r) => r.request)).size !== rows.length ||
       completed.size !== threads.size ||
       !root ||
@@ -391,6 +404,8 @@ export function evidence(arm: Arm) {
       participants.push({ profile: role.name, requests: samples.length, ...totals });
     }
     if (participants.reduce((n, p) => n + p.requests, 0) !== rows.length) throw Error();
+    for (const r of rows) previous?.requests.add(r.request);
+    for (const child of threads.keys()) previous?.children.add(child);
     return { participants, retries };
   }
   return { observer, collect };
@@ -399,7 +414,7 @@ export function evidence(arm: Arm) {
 async function measure(arm: Arm, coding?: { task: CodingTask; grader: string }) {
   return inProject(coding?.task ?? "tuning", async (project) => {
     const routed = arm === "routed";
-    await configure(project, routed);
+    await configureBenchmark(project, routed);
     return withServer(project, routed ? "routed" : "observed", async (lines, send) => {
       const { observer, collect } = evidence(arm);
       const result = await runTrial(

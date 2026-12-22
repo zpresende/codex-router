@@ -3,10 +3,11 @@ import type { InstallMode } from "./installation";
 import type { SettingsAction } from "./project";
 import type { Key } from "node:readline";
 import { version } from "../package.json";
-import { estimatedStandardUsd, profileLabel, RouterError, worker } from "./decision";
+import { estimatedStandardUsd, profileLabel, RouterError } from "./decision";
+import { formatStats, type StatsReport, type StatsView } from "./stats";
 
 // Style terminal output only. The CLI's JSON and all hook responses bypass this layer.
-export function terminal(stream: NodeJS.WriteStream) {
+export function terminal(stream: Pick<NodeJS.WriteStream, "isTTY" | "columns">) {
   const color = stream.isTTY && process.env.NO_COLOR === undefined && process.env.TERM !== "dumb";
   const paint = (code: string, text: string) => (color ? `\x1b[${code}m${text}\x1b[0m` : text);
   const accent = (text: string) => paint("36", text);
@@ -34,11 +35,12 @@ export function terminal(stream: NodeJS.WriteStream) {
     `\n  ${accent("◆")}  ${bold("Codex Router")}  ${muted("·  " + title)}\n`;
   const success = (text: string) => `  ${paint("32", "✓")}  ${text}`;
   const next = (text: string) => `  ${accent("→")}  ${text}`;
-  const error = (text: string) => `  ${paint("31;1", "Error")}  ${text}`;
+  const error = (text: string) =>
+    paragraph("Error  " + text).replace("Error", paint("31;1", "Error"));
   return { accent, bold, muted, header, success, next, error, paragraph, width };
 }
 
-type Choices = readonly [answers: readonly string[], label: string][];
+type Choices = readonly (readonly [answers: readonly string[], label: string])[];
 
 // Readline never echoes input. Build visible shortcuts only from the allowed
 // answers, so even a credential pasted into a menu stays private.
@@ -49,7 +51,7 @@ function matchChoice(choices: Choices, value: string) {
   return { index, text: prefix?.slice(0, token.length) };
 }
 
-export async function ask(message: string, title: string, choices?: Choices) {
+export async function ask(message: string, title: string, choices?: Choices, initial = 0) {
   const { createInterface } = await import("node:readline/promises");
   const input = process.stdin;
   const output = process.stderr;
@@ -57,7 +59,7 @@ export async function ask(message: string, title: string, choices?: Choices) {
   const rl = createInterface({ input, terminal: true, historySize: 0 });
   const controller = new AbortController();
   const cursor = process.env.TERM !== "dumb";
-  let selected = 0;
+  let selected = initial;
   let submitted = false;
   let highlighted: number | undefined;
   let previous = "";
@@ -108,7 +110,7 @@ export async function ask(message: string, title: string, choices?: Choices) {
       }
       selected =
         index < 0 ? 0 : (index + (key.name === "down" ? 1 : -1) + choices.length) % choices.length;
-    } else selected = 0;
+    } else selected = initial;
   }
   // Inspect the complete edited line once per chunk, never each byte of a paste.
   function onInput(chunk: Buffer | string) {
@@ -128,7 +130,7 @@ export async function ask(message: string, title: string, choices?: Choices) {
     // Only accept the same exact shortcut the menu showed as valid.
     const index = answer ? matchChoice(choices, answer).index : selected;
     const result = choices[index]?.[0][0];
-    if (result === undefined) throw new RouterError("Invalid choice. Setup cancelled.");
+    if (result === undefined) throw new RouterError("Invalid choice. Cancelled.");
     return result;
   } catch (error) {
     if (error instanceof RouterError) throw error;
@@ -174,8 +176,10 @@ export function help() {
     paragraph("Automatically choose a model and reasoning effort for each task."),
     "",
     "  " + bold("Get started"),
+    row("demo [--json]", "Replay a real session offline without an API key"),
     row("setup [path]", "Choose an API key and optionally enable routing"),
     row("setup --shared", "Set the default API key for your projects"),
+    row("verify [--json] [path]", "Walk through your first routed prompt"),
     row("doctor [--json] [path]", "Diagnose local routing without API requests"),
     row("update [--check] [--json]", "Install the latest macOS release or just check"),
     row("update --use-binary", "Switch a source link to the standalone release"),
@@ -188,15 +192,22 @@ export function help() {
     row("init --reuse-settings", "Reinstall with existing settings for the selected mode"),
     row("init --reset-settings", "Back up existing settings and start with defaults"),
     row("status [path]", "Check the installation and worker profiles"),
-    row("remove [path]", "Remove routing from a project"),
     row("history on|off [path]", "Start or stop local history"),
     row("execution on|off [path]", "Add or remove the worker activity hook"),
     row("stats [--days N] [--json] [path]", "Review selections and Decisions usage"),
+    row("stats --interactive [path]", "Explore time ranges and worker activity"),
     "",
     "  " + bold("Test routing"),
     row("preview [--defaults]", "Inspect a request locally without sending it"),
     row("route", "Ask Decisions to choose a worker"),
     row("retry <name> complexity", "Request one stronger worker"),
+    "",
+    "  " + bold("Remove Codex Router"),
+    row("remove [path]", "Disable routing in one project and keep keys and history"),
+    row("key remove", "Choose a saved API key to forget"),
+    row("key remove --project [path]", "Forget only this checkout's key"),
+    row("key remove --shared", "Forget the default key for all projects"),
+    row("uninstall [--dry-run]", "Preview or remove the CLI and current project routing"),
     "",
     "  " + bold("Automation"),
     row("key", "Replace the default key with a key from stdin"),
@@ -206,6 +217,38 @@ export function help() {
     muted(paragraph("Pipe text to preview and route. Never include secrets.")),
     "",
   ].join("\n");
+}
+
+export async function browseStats(read: (days?: number) => StatsReport, days?: number) {
+  let view: StatsView = "overview";
+  let report = read(days);
+  while (true) {
+    console.log(formatStats(report, terminal(process.stdout), view));
+    const action = await ask("Use ↑/↓ or a shortcut, then Return.", "Explore stats", [
+      [["q"], "Exit"],
+      [["o"], "Overview"],
+      [["p"], "Profiles"],
+      [["s"], "Recent selections"],
+      [["w"], "Worker activity"],
+      [["t"], "Time range"],
+      [["r"], "Refresh"],
+    ]);
+    if (action === "q") return;
+    if (action === "t") {
+      const period = await ask("Choose a rolling period.", "Time range", [
+        [["a"], "All time"],
+        [["1"], "Last 24 hours"],
+        [["7"], "Last 7 days"],
+        [["30"], "Last 30 days"],
+      ]);
+      days = period === "a" ? undefined : Number(period);
+    }
+    if (action === "t" || action === "r") report = read(days);
+    else if (action === "p") view = "profiles";
+    else if (action === "s") view = "recent";
+    else if (action === "w") view = "workers";
+    else view = "overview";
+  }
 }
 
 type Result = NonNullable<Awaited<ReturnType<typeof main>>>;
@@ -333,119 +376,7 @@ export function formatResult(result: Result, forceJson = false) {
       "",
     ].join("\n");
   }
-  if ("totals" in result) {
-    const { totals: t, days, history } = result;
-    const period = days === null ? "All time" : days === 1 ? "Last 24 hours" : `Last ${days} days`;
-    const lines = [
-      header("Routing usage · " + period),
-      field(
-        "History",
-        {
-          on: "On",
-          off: "Off",
-          uninstalled: "Routing is not installed",
-          unknown: "Check codex-router doctor",
-        }[history],
-      ),
-    ];
-    if (history === "off")
-      lines.push(next("Run codex-router history on to record future selections."));
-    if (result.execution || result.workerTurns) {
-      lines.push(
-        "",
-        "  " + bold("Worker activity · completed model requests"),
-        field(
-          "Execution hook",
-          result.execution ? (history === "on" ? "Configured" : "Paused") : "Off",
-        ),
-        field("Worker turns", result.workerTurns),
-      );
-      if (result.workerTurns) {
-        lines.push(
-          "",
-          "  " + bold("Recent worker turns · UTC"),
-          "  Time                 Worker role       Observed model",
-        );
-        for (const turn of result.recentWorkerTurns) {
-          const role = worker(turn.role);
-          const difference = turn.modelMatchesRole === false ? "  ·  model mismatch" : "";
-          lines.push(
-            "  " + turn.created_at + "  " + profileLabel(role).padEnd(18) + turn.model + difference,
-          );
-        }
-        lines.push(
-          muted(
-            paragraph(
-              "Effort comes from the role. The hook cannot verify effort, match a turn to a selection or confirm task success.",
-            ),
-          ),
-        );
-      } else
-        lines.push(
-          paragraph("No worker requests observed in this period. Check hook approval in /hooks."),
-        );
-      if (t.requests) lines.push("", "  " + bold("Routing selections"));
-    } else if (history === "on") {
-      lines.push(next("Run codex-router execution on to record worker activity."));
-    }
-    if (!t.requests) {
-      lines.push(
-        "",
-        paragraph(days ? "No selections recorded in this period." : "No selections recorded yet."),
-        "",
-      );
-      return lines.join("\n");
-    }
-    const count = (n: number) => n.toLocaleString("en-US");
-    const sources = { hook: "Prompt", route: "Manual", retry: "Retry", unknown: "Unknown" };
-    lines.push(
-      field("Selections", bold(count(t.requests))),
-      field(
-        "By source",
-        `Prompts ${count(t.submissions)} · Manual ${count(t.manual)} · Retries ${count(t.retries)}` +
-          (t.unknown ? ` · Unknown ${count(t.unknown)}` : ""),
-      ),
-      "",
-      "  " + bold("Decisions API"),
-      field("Mean latency", t.mean_ms + " ms"),
-      field(
-        "Input tokens",
-        t.known_input_tokens === null ? "Unreported" : count(t.known_input_tokens),
-      ),
-      field(
-        t.reported && t.reported < t.requests ? "Partial estimate" : "Est. input cost",
-        usd(t.estimated_standard_usd),
-      ),
-      muted(
-        paragraph(
-          `Tokens reported for ${count(t.reported)} of ${count(t.requests)}. Estimates use the standard uncached rate. Actual charges may vary.`,
-        ),
-      ),
-      "",
-      "  " + bold("Selected profiles"),
-    );
-    for (const row of result.routes) {
-      const percent = ((100 * row.requests) / t.requests).toFixed(1);
-      lines.push(
-        field(
-          profileLabel(worker(row.worker)),
-          `${count(row.requests)}  ·  ${percent}%  ·  ${row.mean_ms} ms avg`,
-        ),
-      );
-    }
-    lines.push("", "  " + bold("Recent selections · UTC"));
-    for (const row of result.recent) {
-      const stamp = row.created_at.slice(0, 16);
-      const info = `${profileLabel(worker(row.worker)).padEnd(14)}${sources[row.source].padEnd(8)}${row.latency_ms} ms`;
-      lines.push(field(stamp, info));
-    }
-    lines.push(
-      "",
-      muted(paragraph("Check execution in Codex. Subscription savings are not measured.")),
-      "",
-    );
-    return lines.join("\n");
-  }
+  if ("totals" in result) return formatStats(result, terminal(process.stdout));
   const mode = (value: "personal" | "team", ignored: string[]) => [
     field(
       "Mode",
@@ -464,15 +395,11 @@ export function formatResult(result: Result, forceJson = false) {
   ];
   const nextSteps = () => [
     "",
-    "  " + bold("Next steps"),
+    "  " + bold("Check your first prompt"),
+    next("Run codex-router verify in this project."),
     paragraph(
-      "1. In Codex, review the project hook in /hooks or Settings → Hooks. Approve it if you trust it.",
+      "The guide starts offline. Review /hooks in Codex, then choose whether to try a prompt and check the worker.",
     ),
-    paragraph("2. Start a new chat with Sol Low as the coordinator."),
-    paragraph("3. Try “Which command runs the tests?” This may use API credits."),
-    paragraph("4. Check the subagent panel to see which worker ran."),
-    "",
-    next("Run codex-router doctor in the project for an offline check."),
   ];
   if ("setup" in result) {
     const { source, verified } = result.setup;
@@ -505,9 +432,13 @@ export function formatResult(result: Result, forceJson = false) {
         field("Routing", "Off"),
         ...keyReminder,
         "",
-        paragraph("To enable routing later, run one of these commands at the project root."),
-        next("codex-router init --personal   Only for this checkout"),
-        next("codex-router init --team       Review changes in Git"),
+        paragraph("To enable routing later, run an available command at the project root."),
+        ...(result.available.includes("personal")
+          ? [next("codex-router init --personal   Only for this checkout")]
+          : []),
+        ...(result.available.includes("team")
+          ? [next("codex-router init --team       Review changes in Git")]
+          : []),
       );
     } else {
       const { project } = result;
@@ -544,7 +475,9 @@ export function formatResult(result: Result, forceJson = false) {
         field("Directory notes", result.directoryContexts),
         "",
         success("Routing is installed."),
+        ...result.hookNotice.map(paragraph),
         next(result.hookTrust),
+        next("Run codex-router verify for a guided first prompt."),
         next(
           result.history
             ? "Run codex-router stats to review selections."
@@ -564,6 +497,7 @@ export function formatResult(result: Result, forceJson = false) {
       field("Workers", result.workers),
       field("Settings", JSON.stringify(result.settingsPath)),
       field("Coordinator", result.coordinator),
+      ...result.hookNotice.map(paragraph),
       ...settingsResult(result),
       ...nextSteps(),
       "",
@@ -583,6 +517,7 @@ export function formatResult(result: Result, forceJson = false) {
           : result.settingsAction === "reset"
             ? [next("Existing settings will be backed up and reset to defaults.")]
             : []),
+      ...result.hookNotice.map(paragraph),
       field("Files to change", result.files.length),
       ...result.files.map((file) => "    " + JSON.stringify(file)),
       success("No conflicts found in " + JSON.stringify(result.root)),
@@ -593,6 +528,10 @@ export function formatResult(result: Result, forceJson = false) {
       header("Removal") +
       "\n" +
       success("Removed routing from this project.") +
+      "\n" +
+      paragraph("Saved keys and local history are unchanged.") +
+      "\n" +
+      next("To forget a saved key, run codex-router key remove.") +
       (result.retainedEditedSettings
         ? "\n  Kept settings at " +
           JSON.stringify(result.settingsPath) +
