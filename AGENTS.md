@@ -17,6 +17,17 @@ subscription usage.
   delegate first, wait for the worker without polling and check returned evidence
   without repeating completed work. Preserve follow-up context, requested formats and
   the retry rules in both modes. Keep the installed Team block stable.
+- Load `src/home.ts` only with no arguments in a fully interactive terminal. Preserve
+  redirected help and process command help before any command side effects. Keep the
+  dashboard read-only until a user chooses an action. Show hook and worktree notices
+  on the dashboard and before resume. Share the private checkout, status and full
+  settings revision with verification. Recheck after confirmation before changing
+  tracking or pause state. Offer setup for a missing shortcut only after validating
+  the active Homebrew formula and its destination without writing.
+- `src/readiness.ts` shares Codex, checkout identity and storage checks with doctor.
+  Keep `check` credential-free and read-only. Validate pause storage even when both
+  databases are off. Offer key-only setup when Codex is missing. Launch verification
+  from setup only by explicit choice for a non-paused installation.
 - `src/doctor.ts` runs read-only local diagnostics. Reuse the installation checks and
   credential selection order. Skip credential lookup on local failures. Report only the
   key source. Never open databases, run workers or send requests during diagnosis.

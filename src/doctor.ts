@@ -1,17 +1,17 @@
-import { accessSync, constants, existsSync, realpathSync, statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import { version } from "../package.json";
 import { credentialSource } from "./credentials";
 import { RouterError, workers } from "./decision";
-import { location } from "./history";
+import { checkStorage, codexChecks } from "./readiness";
 import type { InstallMode } from "./installation";
 import {
   checkHook,
+  checkoutIdentity,
   checkInstructions,
   checkProjectConfig,
   checkVisibility,
   checkWorker,
   configuration,
-  disabledUserFeatures,
   installationInfo,
   hookAdvice,
   installationOptions,
@@ -92,36 +92,7 @@ export async function doctor(target: string, options: Options = {}) {
       }
     }
   }
-  if (!which("codex"))
-    report(
-      "codex",
-      "warn",
-      "Codex CLI is missing from PATH.",
-      "Run command -v codex in the terminal you use for Codex. If it prints nothing, install the Codex CLI or fix PATH.",
-    );
-  else report("codex", "pass", "Codex CLI found on PATH.");
-
-  const home = options.home ?? process.env.HOME;
-  const codexHome = options.codexHome ?? process.env.CODEX_HOME;
-  if (home) {
-    try {
-      const disabled = disabledUserFeatures(home, codexHome);
-      if (disabled.length)
-        report(
-          "userConfig",
-          "warn",
-          `Codex user settings disable ${disabled.join(", ")}.`,
-          "Check that hooks and subagents are enabled in your active Codex session.",
-        );
-    } catch {
-      report(
-        "userConfig",
-        "warn",
-        "Could not check Codex user settings.",
-        "Check config.toml in your Codex home for invalid TOML, links or permission issues.",
-      );
-    }
-  }
+  checks.push(...codexChecks(options));
 
   const project = inspect(
     "project",
@@ -129,14 +100,16 @@ export async function doctor(target: string, options: Options = {}) {
       if (!which("git")) throw new RouterError("Git is missing from PATH.");
       if (!statSync(target, { throwIfNoEntry: false })?.isDirectory())
         throw new RouterError("Choose an existing project directory.");
-      return projectPaths(target);
+      const current = projectPaths(target);
+      checkoutIdentity(current);
+      return current;
     },
     "Git checkout found.",
     "Check Git and run codex-router doctor in a local repository.",
   );
 
   if (project) {
-    const { root, gitDir } = project;
+    const { root } = project;
     let info: ReturnType<typeof installationInfo>;
     try {
       info = installationInfo(root);
@@ -251,16 +224,7 @@ export async function doctor(target: string, options: Options = {}) {
       if (cfg?.history || cfg?.followUps) {
         inspect(
           "storage",
-          () => {
-            accessSync(gitDir, constants.W_OK | constants.X_OK);
-            for (const file of [
-              ...(cfg.history ? ["codex-router.sqlite" as const] : []),
-              ...(cfg.followUps ? ["codex-router-followups.sqlite" as const] : []),
-            ]) {
-              const path = location(project, file);
-              if (existsSync(path)) accessSync(path, constants.R_OK | constants.W_OK);
-            }
-          },
+          () => checkStorage(project, cfg),
           "Local storage paths accessible.",
           "Check Git metadata permissions and router database paths.",
         );

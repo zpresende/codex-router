@@ -18,6 +18,20 @@ The versions below are tentative. **Candidates** are proposed changes. **Researc
 
 The proposed release focuses on intelligent delegation, user control and transparency. P0 covers the core work, P1 builds on it and P2 covers longer-term options. Priorities guide investigation and do not guarantee a release date.
 
+### Research sequence for v2.0
+
+| Step | Experiment                                                                     | Evidence to collect                                                                                                                                                                                          |
+| ---- | ------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 10   | [Subagent reuse and reliable handovers](#p0--subagent-lifecycle-and-handovers) | Compare resuming the original worker with a fresh handover. Include interrupted and interleaved tasks, changed files, profile changes and unavailable workers. Check for lost constraints and repeated work. |
+| 11   | [Alternative coordinator and worker models](#p0--expanded-model-support)       | Change one role at a time against the current baseline. Verify actual model and effort, correctness, time to first worker, full turn time and estimated credits including retries.                           |
+| 12   | [Longer sessions with real edits](#p0--longer-development-sessions)            | Compare complete working trees, tests and usage across multiple tasks and follow-ups.                                                                                                                        |
+
+### P0 · Longer development sessions
+
+**Research** · Run matched direct and routed sessions in separate disposable writable clones of the same starting commit. Include a multi-file change, an unrelated interruption, a bug report, a return to the original task and a review that requires a correction. Cover both Personal and Team mode. Preserve unrelated edits and check the final diff and regression suite against criteria fixed before the run.
+
+Repeat with the order reversed. Report task failures, retries, missing evidence, handover quality and time to a verified result. Count coordinator and worker usage together and report Decisions cost separately. Keep the existing read-only benchmarks as independent baselines. Agree on a live trial budget and confirm credits before starting.
+
 ### P0 · Subagent lifecycle and handovers
 
 **Candidate** · Give the manager an overview of who worked on what in the current chat and checkout. Track each subagent's assignment, confirmed model and effort, last known status, verified progress and open questions. Mark missing evidence as unknown. A route selection alone cannot establish that a subagent ran.
@@ -101,7 +115,7 @@ For example, once an API contract is agreed, separate subagents could implement 
 
 **Candidates**
 
-- Rename `Workers` to `Subagent profiles` in terminal summaries. Distinguish the number of available model and reasoning level combinations from the number of active subagents.
+- Test whether newcomers can distinguish installed subagent profiles from running workers in the dashboard and verification guide.
 - Make it clear at each step what the router has verified locally, what still needs approval in Codex and how to confirm which subagent completed the task.
 - Give a specific recovery step when setup finds conflicting hooks or when Codex may be loading a hook from a different checkout.
 

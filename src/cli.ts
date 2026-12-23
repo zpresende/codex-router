@@ -33,7 +33,7 @@ import { compareUsage, record, stats } from "./history";
 import { probeToken, reportProbe } from "./probe";
 import { openFollowUps } from "./followups";
 import { credential, runSetup, saveKey } from "./credentials";
-import { browseStats, chooseSettings, formatResult, help, terminal } from "./terminal";
+import { ask, browseStats, chooseSettings, formatResult, help, terminal } from "./terminal";
 
 const inputSchema = z.object({
   hook_event_name: z.string(),
@@ -176,8 +176,27 @@ async function stdin() {
 }
 export async function main(args: string[]) {
   const [action, a, b] = args;
-  if (!action || action === "--help" || action === "help" || action === "-h") {
-    console.log(help());
+  const interactiveTerminal = process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY;
+  if (!action && interactiveTerminal) {
+    const { home } = await import("./home");
+    return home(execute);
+  }
+  if (!action || action === "help" || args.includes("--help") || args.includes("-h")) {
+    const words = args.filter((arg) => arg !== "--help" && arg !== "-h" && arg !== "help");
+    console.log(help(words[0] === "key" && words[1] === "remove" ? "key remove" : words[0]));
+    return;
+  }
+  if (action === "check") {
+    const paths = args.slice(1).filter((arg) => arg !== "--json");
+    const json = args.includes("--json");
+    if (
+      paths.length > 1 ||
+      paths[0]?.startsWith("-") ||
+      args.length !== 1 + paths.length + Number(json)
+    )
+      throw new RouterError("Usage: codex-router check [--json] [path]");
+    const { readiness } = await import("./readiness");
+    if (!readiness(paths[0] ?? process.cwd(), json)) process.exitCode = 1;
     return;
   }
   if (action === "demo") {
@@ -191,7 +210,7 @@ export async function main(args: string[]) {
     if (!process.stdin.isTTY || !process.stdout.isTTY || !process.stderr.isTTY)
       throw new RouterError("Run codex-router playground in an interactive terminal.");
     const { runPlayground } = await import("./playground");
-    return runPlayground();
+    return runPlayground({ setup: (root) => execute(["setup", root]) });
   }
   if (action === "hook") {
     const data = await Bun.stdin.text();
@@ -364,14 +383,40 @@ export async function main(args: string[]) {
       throw new RouterError("Unknown command. Try --help.");
   }
 }
+async function execute(args: string[]): Promise<void> {
+  const result = await main(args);
+  if (result === undefined) return;
+  if ("checks" in result && !result.ok) process.exitCode = 1;
+  console.log(formatResult(result, args.includes("--json")));
+  if (
+    "setup" in result &&
+    (result.routing === "installed" || result.routing === "existing") &&
+    !result.project.paused &&
+    process.stdin.isTTY &&
+    process.stdout.isTTY &&
+    process.stderr.isTTY
+  ) {
+    const root = result.project.root;
+    const identity = checkoutIdentity(projectPaths(root));
+    const choice = await ask(
+      "Start with local checks. Only you can approve the hook and submit a prompt in Codex.",
+      "Open verification now?",
+      [
+        [["q"], "Finish setup"],
+        [["v"], "Start verification"],
+      ],
+    );
+    if (choice === "v") {
+      if (identity !== checkoutIdentity(projectPaths(root)))
+        throw new RouterError("Checkout changed. Run codex-router verify in the intended project.");
+      await execute(["verify", root]);
+    }
+  }
+}
+
 if (import.meta.main) {
   try {
-    const args = process.argv.slice(2);
-    const result = await main(args);
-    if (result !== undefined) {
-      if ("checks" in result && !result.ok) process.exitCode = 1;
-      console.log(formatResult(result, args.includes("--json")));
-    }
+    await execute(process.argv.slice(2));
   } catch (e) {
     const message = errorText(e);
     console.error(process.stderr.isTTY ? terminal(process.stderr).error(message) : message);

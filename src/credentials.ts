@@ -349,15 +349,23 @@ export async function configure(
 
 export function setupTarget(target?: string) {
   if (target === "--shared") return undefined;
+  if (!Bun.which("git"))
+    throw new RouterError(
+      "Install Git or add it to PATH. For default key setup only, use codex-router setup --shared.",
+    );
   if (target === undefined) return findProjectRoot();
   if (!target || target.startsWith("-") || !existsSync(target))
     throw new RouterError("Choose a Git project or use codex-router setup --shared.");
   return projectRoot(target);
 }
 
-export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: boolean }) {
+function requireSetupTerminal() {
   if (!process.stdin.isTTY || !process.stderr.isTTY)
     throw new RouterError("Run codex-router setup in an interactive terminal.");
+}
+
+export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: boolean }) {
+  requireSetupTerminal();
   const { root, sharedOnly, env } = options;
   const { header, bold, muted, success, accent, paragraph } = terminal(process.stderr);
   const write = (line: string) => process.stderr.write(line + "\n");
@@ -401,7 +409,16 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
       ),
     );
   }
+  let keyOnly = false;
   if (initial?.available.length) {
+    write(success("Git checkout checked · Available modes · " + initial.available.join(", ")));
+    const { beforeActivation } = await import("./readiness");
+    keyOnly = !(await beforeActivation());
+    recheck();
+    if (keyOnly)
+      write(paragraph("Key setup only. Run codex-router setup again when Codex is available."));
+  }
+  if (initial?.available.length && !keyOnly) {
     write("\n  " + bold("1 of 2 · Set up your API key"));
     write(paragraph("Routing is off. You'll choose whether to enable it next."));
   } else if (initial?.current.installed) {
@@ -418,7 +435,8 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
     checkCheckout();
     const latest = inspectSetupProject(root);
     if (
-      latest?.current.mode !== initial?.current.mode ||
+      (latest?.current.installed && latest.current.mode) !==
+        (initial?.current.installed && initial.current.mode) ||
       latest?.hookNotice.join() !== initial?.hookNotice.join() ||
       latest?.available.join() !== initial?.available.join()
     )
@@ -458,6 +476,7 @@ export async function setup(options: Omit<SetupOptions, "ask"> & { sharedOnly?: 
       return { setup: result, routing: "existing" as const, project: latest.current };
     if (!latest?.available.length) return { setup: result, root, routing: "source" as const };
     const { available } = latest;
+    if (keyOnly) return { setup: result, root, available, routing: "keyOnly" as const };
     const choices: [string[], string][] = [[no, "Leave routing off"]];
     const descriptions: string[] = [];
     if (available.includes("personal")) {
@@ -540,6 +559,7 @@ function setupProblem(error: unknown, keyState: string, initial = false) {
 }
 
 export function runSetup(target?: string) {
+  requireSetupTerminal();
   return setup({
     root: setupTarget(target),
     sharedOnly: target === "--shared",

@@ -193,17 +193,23 @@ export async function chooseSettings(
   process.stderr.write("  Routing remains disabled. No project files changed.\n");
 }
 
-export function help() {
+export function help(topic?: string) {
   const { header, accent, bold, muted, paragraph, width } = terminal(process.stdout);
-  const row = (command: string, description: string) =>
-    width < 76 || command.length >= 26
-      ? "  " + accent(command) + "\n" + muted(paragraph(description))
-      : "  " + accent(command.padEnd(26)) + description;
-  return [
+  const selected: string[] = [];
+  const row = (command: string, description: string) => {
+    const line =
+      width < 76 || command.length >= 26
+        ? "  " + accent(command) + "\n" + muted(paragraph(description))
+        : "  " + accent(command.padEnd(26)) + description;
+    if (topic && (command === topic || command.startsWith(topic + " "))) selected.push(line);
+    return line;
+  };
+  const full = [
     header(`v${version}`),
     paragraph("Automatically choose a model and reasoning effort for each task."),
     "",
     "  " + bold("Get started"),
+    row("check [--json] [path]", "Check readiness without accessing credentials"),
     row("demo [--json]", "Explore offline scenarios without an API key"),
     row("playground", "Edit sample prompts or try your own without running workers"),
     row("setup [path]", "Choose an API key and optionally enable routing"),
@@ -251,9 +257,52 @@ export function help() {
     "  " + bold("Automation"),
     row("key", "Replace the default key with a key from stdin"),
     row("hook", "Handle a Codex UserPromptSubmit event"),
+    row("observe", "Handle a worker observation from stdin"),
     "",
-    muted(paragraph("Run codex-router setup in your Git project to get started.")),
+    muted(paragraph("Run codex-router with no arguments for the menu.")),
+    muted(paragraph("Use codex-router help <command> for details.")),
     muted(paragraph("Pipe text to preview and route. Never include secrets.")),
+    "",
+  ].join("\n");
+  if (!topic) return full;
+  if (!selected.length) throw new RouterError("Unknown command. Try --help.");
+  const tips: Record<string, string> = {
+    demo: "Choose a recording with the arrow keys. Press Return to step through turns or type a and press Return to replay all.",
+    status: "Check installed files and local settings. Confirm hook approval in Codex with /hooks.",
+    pause: "Skip Decisions and delegation on new prompts here. Use resume to restore routing.",
+    resume: "New prompts and applicable notes can go to Decisions and use API credits.",
+    remove:
+      "Run at the checkout root. Edited settings, saved keys and recorded history are preserved.",
+    observe: "Used by the optional asynchronous worker hook. Receives a Codex event on stdin.",
+    hook: "Called by Codex. A submission can send prompt text to Decisions and spend API credits.",
+    setup:
+      "Run in a Git project. Key setup and project activation are separate. New projects stay off by default. Use --shared for the default key only.",
+    check:
+      "Checks Git, Codex availability and project files offline. Run doctor after installation.",
+    init: "Combine a mode with --dry-run to preview changes. Team is the default. Choose either --reuse-settings or --reset-settings for retained settings.",
+    playground:
+      "Examples have fixed targets. Custom prompts require a separately approved Decisions request for a real selection.",
+    verify: "Starts offline. You approve the hook and submit the optional test in Codex.",
+    doctor: "Reads the local credential source after project checks. No request is sent.",
+    activity: "Enable history for selections and execution for separate worker observations.",
+    stats: "Choose --compare or --interactive. Use --days 1 to 9999. History is off by default.",
+    history: "Turning history off keeps existing records. In Team mode review changes in Git.",
+    execution: "Enable history first. Review hook changes in /hooks and start a new chat.",
+    preview:
+      "Pipe synthetic text on stdin. The request is printed locally, including applicable notes.",
+    route: "Pipe synthetic text on stdin. Sends a billable Decisions request. Check credits first.",
+    retry:
+      "Use only for unresolved complexity. Check credits before sending another Decisions request.",
+    key: "Piping a key replaces your default key without confirmation. Use setup for interactive entry.",
+    "key remove": "Choose one scope. Removing a key can interrupt routing in projects using it.",
+    uninstall: "Start with --dry-run. Remove routing from other projects before removing the CLI.",
+    update: "--check is read-only. For Homebrew use brew upgrade codex-router.",
+  };
+  return [
+    header(topic),
+    ...selected,
+    "",
+    paragraph(tips[topic] ?? "Run codex-router --help to see related commands."),
     "",
   ].join("\n");
 }
@@ -494,6 +543,13 @@ export function formatResult(result: Result, forceJson = false) {
         ),
         "",
         next("To enable routing, run codex-router setup in a Git project."),
+      );
+    } else if (result.routing === "keyOnly") {
+      lines.push(
+        header("Key setup complete"),
+        field("Routing", "Off"),
+        ...keyDetails,
+        next("Run codex-router setup when Codex is available."),
       );
     } else if (result.routing === "off" || result.routing === "cancelled") {
       lines.push(

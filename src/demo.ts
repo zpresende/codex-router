@@ -208,6 +208,38 @@ const additionalScenarios = [
       },
     ],
   },
+  {
+    id: "uploads",
+    title: "Upload labels",
+    source: "docs/mixed-benchmark.jsonl",
+    recordedOn: "2026-12-22",
+    routerVersion: "1.4.0",
+    development: true,
+    paraphrased: true,
+    description:
+      "Two live Decisions calls in one read-only chat. Sol Low delegated both tasks. Both solutions passed the same checks as direct Astra High.",
+    turns: [
+      {
+        title: "Rename a label",
+        prompt: "Change the completion label to Uploaded. Keep all other labels.",
+        model: "Sol",
+        effort: "Medium",
+        decisionMs: 1712,
+        turnMs: 32299,
+        checks: 6,
+      },
+      {
+        title: "Handle file counts",
+        prompt:
+          "Support file counts and singular or plural labels. Keep the old string inputs working.",
+        model: "Sol",
+        effort: "High",
+        decisionMs: 1734,
+        turnMs: 42289,
+        checks: 12,
+      },
+    ],
+  },
 ] as const;
 
 const scenarios = [mixed, ...additionalScenarios];
@@ -234,7 +266,7 @@ export async function runDemo(json: boolean) {
     [
       header("Offline demo"),
       paragraph(
-        "Follow a chat in 1, compare time and credits in 2–3, or explore retries and blocked requests in 4–5.",
+        "Follow a chat in 1, compare time and credits in 2–3, explore retries and blocks in 4–5, or see effort change in 6.",
       ),
       muted(paragraph("No API calls, workers or file changes.")),
     ].join("\n"),
@@ -267,6 +299,23 @@ export async function runDemo(json: boolean) {
         return;
       }
       console.log(paragraph(`“${item.prompt}”`));
+      if ("turnMs" in item) {
+        console.log(
+          accent(
+            paragraph(
+              `Sol Low → ${item.model} ${item.effort} · ${item.checks}/${item.checks} checks passed`,
+            ),
+          ),
+        );
+        console.log(
+          muted(
+            paragraph(
+              `Decisions ${item.decisionMs} ms · Full turn ${(item.turnMs / 1000).toFixed(2)} s`,
+            ),
+          ),
+        );
+        return;
+      }
       if ("decisionMs" in item) {
         const measurement = (label: string, ms: number, credits: number) =>
           paragraph(`${label}  ${(ms / 1000).toFixed(2)} s · ${credits.toFixed(3)} credits`);

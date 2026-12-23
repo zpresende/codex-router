@@ -1,0 +1,46 @@
+name: Bug report
+description: Report a reproducible installation, routing or verification problem
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please check the [support guide](https://github.com/zpresende/codex-router/blob/main/SUPPORT.md) first. This issue is public. Omit keys, prompts, paths, logs, project notes and private identifiers. No live request is needed.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions and platform
+      description: Include Codex Router, Codex CLI, macOS and Apple Silicon or Intel.
+    validations:
+      required: true
+  - type: dropdown
+    id: installation
+    attributes:
+      label: Installation method
+      options:
+        - Homebrew
+        - Standalone
+        - Source
+        - Other or unknown
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Project mode
+      options:
+        - Before activation
+        - Personal
+        - Team
+        - Unknown
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: How can we reproduce this?
+      description: Use synthetic examples. Mention linked worktrees or existing hooks if relevant.
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What did you expect and what happened?
+      description: Summarize the first unexpected message in your own words.
+    validations:
+      required: true

@@ -90,6 +90,25 @@ function fixture() {
   if (result.exitCode) throw Error("git init failed");
   return path;
 }
+function git(root: string, ...args: string[]) {
+  const result = Bun.spawnSync(
+    [
+      "git",
+      "-c",
+      "user.name=Test",
+      "-c",
+      "user.email=test@example.invalid",
+      "-c",
+      "commit.gpgsign=false",
+      "-c",
+      "core.hooksPath=/dev/null",
+      ...args,
+    ],
+    { cwd: root },
+  );
+  if (result.exitCode) throw Error(result.stderr.toString());
+  return result.stdout.toString();
+}
 afterEach(() => {
   while (dirs.length) rmSync(dirs.pop()!, { recursive: true, force: true });
 });
@@ -3217,25 +3236,6 @@ describe("worker execution visibility", () => {
 
 describe("Git installation modes", () => {
   const ignore = ".codex/.gitignore";
-  function git(root: string, ...args: string[]) {
-    const result = Bun.spawnSync(
-      [
-        "git",
-        "-c",
-        "user.name=Test",
-        "-c",
-        "user.email=test@example.invalid",
-        "-c",
-        "commit.gpgsign=false",
-        "-c",
-        "core.hooksPath=/dev/null",
-        ...args,
-      ],
-      { cwd: root },
-    );
-    if (result.exitCode) throw Error(result.stderr.toString());
-    return result.stdout.toString();
-  }
   const changes = (root: string) => git(root, "status", "--porcelain", "--untracked-files=all");
 
   const projectConfig = ".codex/config.toml";
@@ -4664,7 +4664,7 @@ describe("installation safeguards", () => {
     expect(instructions).toContain("including escalation");
     expect(instructions).toContain("resolve references from this conversation");
     expect(instructions).toContain("identify the missing information instead of guessing");
-    expect(status(root).filesPresent).toBe(true);
+    expect(status(root)).toMatchObject({ installed: true, filesPresent: true });
     const handler = JSON.parse(readFileSync(join(root, hookName), "utf8"));
     const command = handler.hooks.UserPromptSubmit[0].hooks[0].command;
     expect(command).toBe('"$HOME/.local/bin/codex-router" hook');
@@ -6338,6 +6338,327 @@ describe("CLI presentation", () => {
     expect(JSON.parse(run("status")).history).toBe(true);
   });
 
+  test("contextual help works before parsing or running any command", () => {
+    const cwd = fixture();
+    const commands =
+      "setup check verify doctor init update playground demo activity history execution pause resume status stats key remove uninstall preview route retry hook observe".split(
+        " ",
+      );
+    for (const command of commands) {
+      const proc = Bun.spawnSync([...cli, command, "--help"], {
+        cwd,
+        stdin: Buffer.from("do-not-read"),
+      });
+      expect(proc.exitCode).toBe(0);
+      expect(proc.stdout.toString()).toContain(command);
+      expect(proc.stdout.toString()).not.toContain("do-not-read");
+    }
+    const run = (...args: string[]) => Bun.spawnSync([...cli, ...args], { cwd }).stdout.toString();
+    expect(run("help", "setup")).toBe(run("setup", "-h"));
+    expect(run("key", "remove", "--help")).toContain("one scope");
+    expect(run()).toBe(run("--help"));
+    expect(snapshot(cwd)).toEqual([]);
+  }, 15000);
+  test("check is credential-free, distinguishes conflicts and preserves the checkout", () => {
+    const cwd = fixture();
+    const home = mkdtempSync(join(tmpdir(), "router-check-"));
+    dirs.push(home);
+    const check = () =>
+      Bun.spawnSync([...cli, "check", "--json"], {
+        cwd,
+        env: { HOME: home, PATH: home + ":/usr/bin:/bin", DECISIONS_API_KEY: "invalid key" },
+      });
+    expect(check().exitCode).toBe(1);
+    symlinkSync(process.execPath, join(home, "codex"));
+    const result = check();
+    expect(result.exitCode).toBe(process.platform === "darwin" ? 0 : 1);
+    expect(JSON.parse(result.stdout.toString()).ok).toBe(process.platform === "darwin");
+    expect(result.stdout.toString()).not.toContain("invalid key");
+    expect(snapshot(cwd)).toEqual([]);
+    mkdirSync(join(cwd, ".codex"));
+    writeFileSync(join(cwd, ".codex/config.toml"), "[features]\nhooks=false\n");
+    const before = snapshot(cwd);
+    expect(check().exitCode).toBe(1);
+    expect(snapshot(cwd)).toEqual(before);
+  });
+
+  test("check and doctor reject a symlinked checkout before credential access", async () => {
+    const root = fixture();
+    const home = fixture();
+    const metadata = join(home, "metadata");
+    install(root, "team");
+    renameSync(join(root, ".git"), metadata);
+    symlinkSync(metadata, join(root, ".git"));
+    symlinkSync(process.execPath, join(home, "codex"));
+    const result = Bun.spawnSync([...cli, "check", "--json"], {
+      cwd: root,
+      env: { HOME: home, PATH: home + ":/usr/bin:/bin" },
+    });
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout.toString())).toMatchObject({ ok: false });
+    expect(result.stdout.toString()).toContain("without symbolic links");
+    const bin = join(home, ".local/bin");
+    mkdirSync(bin, { recursive: true });
+    symlinkSync(process.execPath, join(bin, "codex-router"));
+    let reads = 0;
+    const report = await doctor(root, {
+      home,
+      codexHome: "",
+      path: bin + ":" + home + ":/usr/bin:/bin",
+      lookup: async () => {
+        reads++;
+        return "shared";
+      },
+    });
+    expect(report.checks).toContainEqual(
+      expect.objectContaining({ id: "project", status: "fail" }),
+    );
+    expect(reads).toBe(0);
+    expect(readlinkSync(join(root, ".git"))).toBe(metadata);
+  });
+
+  test("check validates active storage without opening history or follow-up databases", () => {
+    const root = fixture();
+    const home = fixture();
+    symlinkSync(process.execPath, join(home, "codex"));
+    const { settingsPath } = install(root, "team");
+    const check = (status: "pass" | "warn") => {
+      const result = Bun.spawnSync([...cli, "check", "--json"], {
+        cwd: root,
+        env: { HOME: home, PATH: home + ":/usr/bin:/bin" },
+      });
+      const report = JSON.parse(result.stdout.toString());
+      expect(report.checks).toContainEqual(expect.objectContaining({ id: "storage", status }));
+      expect(report.ok).toBe(status === "pass" && process.platform === "darwin");
+      expect(result.exitCode).toBe(report.ok ? 0 : 1);
+      return result.stdout.toString();
+    };
+    const metadata = join(root, ".git");
+    const db = join(metadata, "codex-router-followups.sqlite");
+    writeFileSync(settingsPath, '{"followUps":true}');
+    check("pass");
+    expect(existsSync(db)).toBe(false);
+    symlinkSync("absent", db);
+    expect(check("warn")).toContain("regular file");
+    expect(readlinkSync(db)).toBe("absent");
+    writeFileSync(settingsPath, '{"history":true}');
+    check("pass");
+    renameSync(metadata, join(root, "metadata"));
+    writeFileSync(metadata, "gitdir: metadata\n");
+    expect(check("warn")).toContain("inside the working tree");
+    writeFileSync(settingsPath, "{}");
+    expect(check("warn")).toContain("inside the working tree");
+    expect(existsSync(join(root, "metadata/codex-router.sqlite"))).toBe(false);
+  });
+
+  async function menu(
+    cwd: string,
+    inputs: (string | (() => string))[],
+    code = 0,
+    args: string[] = [],
+    compiled?: { home: string; executable: string },
+  ) {
+    const home = compiled?.home ?? mkdtempSync(join(tmpdir(), "router-menu-"));
+    if (!compiled) {
+      dirs.push(home);
+      mkdirSync(join(home, ".local/bin"), { recursive: true });
+      symlinkSync(process.execPath, join(home, ".local/bin/codex-router"));
+      symlinkSync(process.execPath, join(home, ".local/bin/codex"));
+    }
+    let output = "";
+    const command = compiled ? [compiled.executable] : cli;
+    const proc = Bun.spawn([...command, ...args], {
+      cwd,
+      env: {
+        HOME: home,
+        PATH: home + "/.local/bin:/usr/bin:/bin",
+        NO_COLOR: "1",
+        TERM: "xterm",
+        DECISIONS_API_KEY: "synthetic-secret",
+      },
+      terminal: {
+        cols: 46,
+        data(tty, bytes) {
+          output += Buffer.from(bytes).toString();
+          if (Bun.stripANSI(output).endsWith("› ")) {
+            const next = inputs.shift();
+            if (next) tty.write(typeof next === "string" ? next : next());
+          }
+        },
+      },
+    });
+    const timer = setTimeout(() => proc.kill(), 9000);
+    try {
+      expect(await proc.exited).toBe(code);
+      expect(inputs).toHaveLength(0);
+      expect(output).not.toContain("synthetic-secret");
+      return Bun.stripANSI(output).replace(/\s+/g, " ");
+    } finally {
+      clearTimeout(timer);
+      proc.terminal?.close();
+    }
+  }
+
+  test("the welcome screen leads to setup and optional verification without submitting", async () => {
+    const root = fixture();
+    const start = await menu(root, ["c\r", "q\r"]);
+    expect(start).toContain("Try offline demo");
+    expect(start).toContain("Available modes");
+    expect(snapshot(root)).toEqual([]);
+    const setup = await menu(root, ["k\r", "\r", "p\r", "v\r", "\r", "q\r"]);
+    expect(setup).toContain("Open verification now?");
+    expect(setup).toContain("First-run verification");
+    expect(setup).toContain("No API request was sent");
+    expect(setup).toContain("Configure tracking");
+    expect(status(root)).toMatchObject({ mode: "personal", paused: false });
+  }, 15000);
+
+  test("playground hands off only to setup, with no draft or live request", async () => {
+    const root = fixture();
+    const text = await menu(root, ["1\r", "s\r", "\r", "\r"], 0, ["playground"]);
+    expect(text).toContain("Exit and start setup");
+    expect(text).not.toContain("Review live request");
+    expect(text.split("1 of 2").at(-1)).not.toContain("primary button");
+    expect(text).toContain("No routing hook was installed");
+    expect(snapshot(root)).toEqual([]);
+  }, 15000);
+
+  test("Homebrew offers setup for a missing Team shortcut and preserves conflicts", async () => {
+    const root = fixture();
+    install(root, "team");
+    const before = snapshot(root);
+    const home = realpathSync(fixture());
+    const keg = join(home, "Cellar/codex-router", version);
+    const executable = join(keg, "bin/codex-router");
+    const opt = join(home, "opt/codex-router");
+    const shortcut = join(home, ".local/bin/codex-router");
+    mkdirSync(dirname(executable), { recursive: true });
+    mkdirSync(dirname(opt));
+    symlinkSync(keg, opt);
+    const build = Bun.spawnSync([
+      process.execPath,
+      "build",
+      "--compile",
+      "--no-compile-autoload-dotenv",
+      "--no-compile-autoload-bunfig",
+      join(import.meta.dir, "../src/cli.ts"),
+      "--outfile",
+      executable,
+    ]);
+    expect(build.exitCode).toBe(0);
+    const run = (inputs: string[]) => menu(root, inputs, 0, [], { home, executable });
+    const first = await run(["c\r", "q\r"]);
+    expect(first).toContain("Set up Homebrew shortcut");
+    expect(first).toContain("Run codex-router setup here");
+    expect(existsSync(join(home, ".local"))).toBe(false);
+    const repaired = await run(["k\r", "\r", "q\r", "q\r"]);
+    expect(repaired).toContain("Project dashboard");
+    expect(readlinkSync(shortcut)).toBe(join(opt, "bin/codex-router"));
+    rmSync(shortcut);
+    symlinkSync("absent", shortcut);
+    const conflict = await run(["q\r"]);
+    expect(conflict).not.toContain("Set up Homebrew shortcut");
+    expect(readlinkSync(shortcut)).toBe("absent");
+    expect(snapshot(root)).toEqual(before);
+  }, 30000);
+
+  test("dashboard shows concurrent hook and worktree warnings before confirming resume", async () => {
+    const root = fixture();
+    git(root, "commit", "--allow-empty", "-qm", "initial");
+    const linked = join(fixture(), "linked");
+    git(root, "worktree", "add", "-q", "--detach", linked);
+    mkdirSync(join(linked, ".codex"));
+    writeFileSync(
+      join(linked, hookName),
+      JSON.stringify({
+        hooks: {
+          UserPromptSubmit: [{ hooks: [{ type: "command", command: "echo private-command" }] }],
+        },
+      }),
+    );
+    install(linked, "team");
+    await main(["pause", linked]);
+    const text = await menu(linked, ["p\r", "b\r", "q\r"]);
+    const [dashboard, confirmation] = text.split("Run codex-router resume?");
+    for (const section of [dashboard, confirmation?.split("[b]")[0]]) {
+      expect(section).toContain("Codex may load hooks from the main checkout");
+      expect(section).toContain("Prompt hooks run concurrently");
+      expect(section).toContain("Decisions may already have received it");
+    }
+    expect(text).not.toContain("private-command");
+    expect(status(linked)).toMatchObject({ paused: true });
+  }, 15000);
+
+  test("dashboard rejects changed private notes and timeouts even with identical status", async () => {
+    for (const mode of ["team", "personal"] as const) {
+      const root = fixture();
+      const { settingsPath } = install(root, mode);
+      await main(["pause", root]);
+      const settings = { context: "private-base", directoryContexts: { src: "private-dir" } };
+      writeFileSync(settingsPath, JSON.stringify(settings));
+      const before = status(root);
+      const updated =
+        mode === "team"
+          ? { ...settings, context: "private-replacement" }
+          : { ...settings, directoryContexts: { src: "private-replacement" } };
+      const change = (value: object) => () => {
+        writeFileSync(settingsPath, JSON.stringify(value));
+        return "y\r";
+      };
+      const resume = await menu(root, ["p\r", change(updated)], 1);
+      const tracking = await menu(
+        root,
+        ["t\r", "h\r", change({ ...updated, timeoutMs: 12000 })],
+        1,
+      );
+      for (const text of [resume, tracking]) {
+        expect(text).toContain("Checkout or routing changed");
+        expect(text).not.toContain("private-");
+      }
+      expect(status(root)).toEqual(before);
+      expect(JSON.stringify(before)).not.toMatch(/private-|revision|timeoutMs/);
+      expect(configuration(projectPaths(root), mode)).toMatchObject({
+        ...updated,
+        timeoutMs: 12000,
+      });
+    }
+  }, 20000);
+
+  test("dashboard changes need confirmation and reject stale choices", async () => {
+    const root = fixture();
+    install(root, "team");
+    const before = snapshot(root);
+    await menu(root, ["p\r", "\r", "t\r", "h\r", "\r", "q\r"]);
+    expect(snapshot(root)).toEqual(before);
+    const changed = await menu(root, [
+      "t\r",
+      "h\r",
+      "y\r",
+      "t\r",
+      "w\r",
+      "y\r",
+      "p\r",
+      "y\r",
+      "q\r",
+    ]);
+    expect(changed).toContain("Team mode changes files");
+    expect(changed).toContain("Resume routing");
+    expect(status(root)).toMatchObject({ paused: true, execution: true, history: true });
+    const stale = await menu(
+      root,
+      [
+        "p\r",
+        () => {
+          writeFileSync(join(root, ".codex/router.json"), '{"history":false}');
+          return "y\r";
+        },
+      ],
+      1,
+    );
+    expect(stale).toContain("Checkout or routing changed");
+    expect(status(root)).toMatchObject({ paused: true });
+  }, 20000);
+
   test("a narrow terminal stacks commands above their descriptions", async () => {
     let output = "";
     const proc = Bun.spawn([...cli, "--help"], {
@@ -7101,7 +7422,8 @@ describe("routing playground", () => {
     expect(late).toContain("settings changed");
     expect(late).not.toContain("sent-request");
     remove(root);
-    const disabled = await play(cwd, ["1\r", "l\r", "q\r"], "mock");
+    const disabled = await play(cwd, ["1\r", "q\r"], "mock");
+    expect(disabled).not.toContain("Review live request");
     expect(disabled).toContain("codex-router setup");
     expect(disabled).not.toMatch(/read-key|sent-request|Send one request/);
   });
@@ -7109,7 +7431,8 @@ describe("routing playground", () => {
   test("pause keeps offline exploration available but prevents a live playground request", async () => {
     const { root, cwd } = enabled();
     await main(["pause", root]);
-    const output = await play(cwd, ["1\r", "l\r", "q\r"], "mock");
+    const output = await play(cwd, ["1\r", "q\r"], "mock");
+    expect(output).not.toContain("Review live request");
     expect(output).toContain("Offline target · Sol Low");
     expect(output).toContain("codex-router resume");
     expect(output).not.toMatch(/read-key|sent-request|Send one request|codex-router setup/);
@@ -7185,7 +7508,29 @@ describe("offline demo", () => {
     const run = Bun.spawnSync(cli, isolated());
     const { additionalScenarios } = JSON.parse(run.stdout.toString());
     const [feed, dashboard, escalation, recovery] = additionalScenarios;
-    expect(additionalScenarios).toHaveLength(4);
+    expect(additionalScenarios).toHaveLength(5);
+    const uploads = additionalScenarios[4];
+    expect(uploads.id).toBe("uploads");
+    const recorded = readFileSync(join(import.meta.dir, "../docs/mixed-benchmark.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line))
+      .filter((row) => row.task === "labels" && row.variant === "current");
+    expect(recorded).toHaveLength(2);
+    expect(uploads.turns).toHaveLength(2);
+    for (const [i, row] of recorded.entries()) {
+      expect(row.source).toBe("live");
+      expect(row.run.correct).toBe(row.run.checks);
+      const profile = worker(row.run.decision.profile);
+      expect(profile.model).toBe(models[0]);
+      expect(uploads.turns[i]).toMatchObject({
+        model: "Sol",
+        effort: profile.effort.charAt(0).toUpperCase() + profile.effort.slice(1),
+        checks: row.run.checks,
+        decisionMs: row.run.decision.latencyMs,
+        turnMs: row.run.turnMs,
+      });
+    }
     expect([feed.id, dashboard.id, escalation.id, recovery.id]).toEqual([
       "pagination",
       "deployments",
@@ -7228,6 +7573,19 @@ describe("offline demo", () => {
     }
   });
 
+  test("the illustrated replay matches the two recorded upload turns", async () => {
+    const text = Bun.stripANSI(await play(["6\r", "a\r", "q\r"])).replace(/\s+/g, " ");
+    const svg = readFileSync(join(import.meta.dir, "../docs/upload-demo.svg"), "utf8");
+    for (const line of [
+      "Sol Low → Sol Medium · 6/6 checks passed",
+      "Sol Low → Sol High · 12/12 checks passed",
+      "Decisions 1712 ms · Full turn 32.30 s",
+      "Decisions 1734 ms · Full turn 42.29 s",
+    ]) {
+      expect(text).toContain(line);
+      expect(svg).toContain(line);
+    }
+  });
   test("recovery reproduces a blocked hook and a separate successful selection offline", async () => {
     const root = fixture();
     install(root, "personal");
@@ -7349,6 +7707,7 @@ describe("interactive setup", () => {
   async function terminalSetup(
     {
       root,
+      missingCodex = false,
       firstRun = false,
       sharedOnly = false,
       columns = 80,
@@ -7359,6 +7718,7 @@ describe("interactive setup", () => {
       blockDuringTest = false,
     }: {
       root?: string;
+      missingCodex?: boolean;
       firstRun?: boolean;
       sharedOnly?: boolean;
       columns?: number;
@@ -7370,6 +7730,9 @@ describe("interactive setup", () => {
     },
     ...inputs: (string | [waitFor: string, input: string | (() => string)])[]
   ) {
+    const home = mkdtempSync(join(tmpdir(), "router-setup-home-"));
+    dirs.push(home);
+    if (!missingCodex) symlinkSync(process.execPath, join(home, "codex"));
     const module = JSON.stringify(join(import.meta.dir, "../src/credentials.ts"));
     const response = {
       answers: [answer("model", route.model), answer("effort", route.effort)],
@@ -7400,7 +7763,8 @@ describe("interactive setup", () => {
     let output = "";
     const proc = Bun.spawn([process.execPath, "--no-env-file", "-e", script], {
       env: {
-        PATH: process.env.PATH,
+        HOME: home,
+        PATH: home + ":/usr/bin:/bin",
         TERM: "xterm-256color",
         ...(noColor ? { NO_COLOR: "1" } : {}),
       },
@@ -7430,6 +7794,18 @@ describe("interactive setup", () => {
       proc.terminal?.close();
     }
   }
+
+  test("missing Codex is surfaced before credentials and key-only setup cannot activate", async () => {
+    const root = fixture();
+    const cancelled = await terminalSetup({ root, missingCodex: true }, "i\r", "r\r", "\r");
+    expect(cancelled).toContain("developers.openai.com/codex/cli/");
+    expect(cancelled).not.toMatch(/read-key|write-ok|test-sent/);
+    const output = await terminalSetup({ root, missingCodex: true }, "k\r", "\r", "\r");
+    expect(output.indexOf("missing from PATH")).toBeLessThan(output.indexOf("read-key"));
+    expect(output).toContain("Key setup complete");
+    expect(output).not.toMatch(/Enable routing|1 of 2|test-sent/);
+    expect(snapshot(root)).toEqual([]);
+  });
   test("first run outside Git explains the default and how to start a project", async () => {
     const raw = await terminalSetup({ firstRun: true }, "synthetic-input\r", "\r");
     expect(raw).not.toBe(Bun.stripANSI(raw));

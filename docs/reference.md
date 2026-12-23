@@ -4,10 +4,17 @@
 
 ## Common commands
 
-Run `codex-router --help` for all options. Project commands use the current Git checkout unless you supply a path. Run `init` and `remove` at the repository root or give the root path explicitly.
+Run `codex-router` in a terminal to open the menu. Use ↑/↓ or a shortcut and press Return. With any stream redirected, the no-argument command prints help. Use `codex-router --help` for the full list and `codex-router setup --help` or `codex-router help setup` for a single command.
+
+In an installed checkout the menu becomes a dashboard. **Project settings** shows local status. **Configure tracking** offers history first, then the optional worker hook. Each change requires confirmation and defaults to **Back**. Turning history off keeps existing records and leaves the worker hook installed. Remove the hook separately if desired. Review Team edits in Git and changed hooks in Codex. The profile count describes installed definitions. Check actual execution in `/subagents`.
+
+The dashboard repeats hook warnings before you resume routing. In a linked worktree, check which checkout supplies the hooks in `/hooks`. Other prompt hooks run concurrently, so a blocking hook might not prevent a Decisions request. If the checkout or routing settings change while you confirm a tracking or pause change, reopen the menu to review them.
+
+Project commands use the current Git checkout unless you supply a path. Run `init` and `remove` at the repository root or give the root path explicitly.
 
 | I want to…                            | Command                                      | Guide                                                           |
 | ------------------------------------- | -------------------------------------------- | --------------------------------------------------------------- |
+| Check project readiness               | `codex-router check`                         | [Before setup](#before-setup)                                   |
 | Explore offline scenarios             | `codex-router demo`                          | [Demo controls](#offline-demo)                                  |
 | Try my own prompt without a worker    | `codex-router playground`                    | [Routing playground](#routing-playground)                       |
 | Configure a key and choose a mode     | `codex-router setup`                         | [Key setup](#set-up-your-api-keys)                              |
@@ -31,14 +38,22 @@ Run `codex-router --help` for all options. Project commands use the current Git 
 
 ## Compatibility
 
-| Environment                       | What we've verified                                                                                                                                                       |
-| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Codex CLI on macOS                | Tested through the local app server in CLI 0.179.0. [All ten profiles ran](delegation.md) and [five live prompts reached the selected workers](real-world-validation.md). |
-| Apple Silicon                     | Tested 1.4.0 from the public Homebrew tap and the standalone installer. Also tested a standalone upgrade from 1.1.0 to 1.2.0.                                             |
-| Intel Mac                         | The release includes an Intel binary. Architecture, ad hoc signature and checksum verified. Execution on Intel hardware is unverified.                                    |
-| Codex in ChatGPT desktop on macOS | [Bundled engine tested](desktop.md) with Team and Personal routing. The desktop interface and live Decisions flow remain unverified.                                      |
-| T3 Code                           | End-to-end routing is unverified.                                                                                                                                         |
-| Linux and Windows                 | No precompiled releases or verified installation instructions.                                                                                                            |
+| Environment                       | What we've verified                                                                                                                                                                               |
+| --------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Codex CLI on macOS                | Tested through the local app server in CLI 0.179.0. [All ten profiles ran](delegation.md) and [five live prompts reached the selected workers](real-world-validation.md).                         |
+| Apple Silicon                     | Tested 1.5.0 from the public Homebrew tap and the native installer on GitHub Actions.                                                                                                             |
+| Intel Mac                         | The [1.5.0 Intel CI job](https://github.com/zpresende/codex-router/actions/runs/51191385740) ran the offline tests, installer, help and version checks. Live routing on Intel remains unverified. |
+| Codex in ChatGPT desktop on macOS | [Bundled engine tested](desktop.md) with Team and Personal routing. The desktop interface and live Decisions flow remain unverified.                                                              |
+| T3 Code                           | End-to-end routing is unverified.                                                                                                                                                                 |
+| Linux and Windows                 | No precompiled releases or verified installation instructions.                                                                                                                                    |
+
+### Before setup
+
+Run `codex-router check` from the target checkout. The command checks for the Codex CLI, disabled user features, Git checkout identity and local routing files. For a fresh project it checks both installation modes. For an installed project it checks the private Git metadata path used by pause and the paths and permissions for any enabled history or follow-up storage. It never creates the Homebrew shortcut, reads a key, opens a database or starts Codex.
+
+JSON output (`check --json [path]` or redirected stdout) includes the checks and remaining manual steps. Exit status 1 means something needs review, including a partial mode conflict or a paused checkout. You can still try the offline demo.
+
+For a new project, setup also checks Codex before reading credentials. If the CLI is missing, choose **Installation guide**, **Check again**, **Set up the key only** or cancel. If you use Codex in a different environment, verify it there before choosing **I use Codex elsewhere**. Confirm sign-in, model access and trust directly in Codex.
 
 ## Installation options
 
@@ -54,6 +69,8 @@ codex-router --version
 ```
 
 Try `codex-router demo` offline without a key or Git project. For live routing, run `codex-router setup` in your Git project, even if a teammate already enabled Team routing. Once routing is enabled, run [`codex-router verify`](#verify-your-first-routed-prompt). If you switched installation methods, repeat setup in each checkout where you removed routing.
+
+If a teammate already installed routing and your Mac lacks the hook shortcut, choose **Set up Homebrew shortcut** in the menu. This starts setup and links `~/.local/bin/codex-router` to the active formula’s stable path. Existing conflicting files and links stay untouched.
 
 Setup creates a per-user shortcut at `~/.local/bin/codex-router` before asking about credentials. This lets hooks find the CLI with a minimal PATH. The shortcut points to Homebrew's stable `opt` path and follows upgrades. It stays in place if you skip activation. Project `init` can also create the shortcut. The demo, `init --dry-run` and `setup --shared` leave it alone.
 
@@ -155,12 +172,13 @@ Run `codex-router demo` anywhere, including outside Git. Choose a scenario with 
 | [Rollout dashboard](session-benchmark.md)                            | On the final turn, adding a status filter took longer and used more estimated credits with routing.                                                                                 |
 | [Worker escalation](delegation.md#ephemeral-sessions-and-escalation) | Six independent tests used real workers with injected blockers and fixed Decisions responses. See when a stronger worker helped and when the coordinator stopped.                   |
 | [Routing recovery](../tests/router.test.ts)                          | A simulated HTTP 403 blocked the submission. A separate submission with a simulated success selected Sol Low. No worker ran in this test.                                           |
+| [Upload labels](mixed-benchmark.md)                                  | Two live selections from the 1.4.0 development checkout. The follow-up raised effort from Medium to High.                                                                           |
 
-The three chats use paraphrased prompts. Each benchmark chat ran once per approach. The times include the full turn, with Decisions API latency shown separately within routed time. Standard credits are estimates including coordination. API costs are separate. See the [benchmark report](session-benchmark.md) for the scope and limitations.
+The recorded chats use paraphrased prompts. Each benchmark chat ran once per approach. The times include the full turn, with Decisions API latency shown separately within routed time. Standard credits are estimates including coordination. API costs are separate. See the [benchmark report](session-benchmark.md) for the scope and limitations.
 
 Type **a** and press Return to replay the whole scenario and return to the menu. Use **b** to go back or **q** to quit, then press Return. After a full replay, Return exits.
 
-The demo reads no credentials, project settings or history. It makes no requests, starts no workers and writes no files. `codex-router demo --json` returns the original chat in `turns` and the other four scenarios in `additionalScenarios`, each with a source and either `turns`, `cases` or `steps`. Redirecting any stream selects JSON automatically. The demo ignores piped input.
+The demo reads no credentials, project settings or history. It makes no requests, starts no workers and writes no files. `codex-router demo --json` returns the original chat in `turns` and the other five scenarios in `additionalScenarios`, each with a source and either `turns`, `cases` or `steps`. Redirecting any stream selects JSON automatically. The demo ignores piped input.
 
 ## Routing playground
 
@@ -169,7 +187,8 @@ Run `codex-router playground` in a terminal. You can explore profiles and edit e
 1. Choose **Add a CLI flag** with ↑/↓ and Return. The **Offline target** is Sol Medium because the task follows a known pattern and requires tests. All five targets come from the [evaluation cases](../tests/cases.ts). A live recommendation can differ.
 2. Choose **Edit prompt** to change the task, or **Another prompt → Write a prompt** to start fresh. Use one line of synthetic text. A detected multiline paste closes the playground and discards the draft. The editor is visible in your terminal, so leave out secrets. Submit a blank line to go back.
 3. Choose **Explore a profile**, then pick a model and effort. Read the [routing criteria](#routing-policy) for your pick. Custom prompts stay local and receive no automatic recommendation offline.
-4. Optionally, in an [enabled checkout](#enable-routing-separately), choose **Review live request**. Review any [project notes](#project-settings-and-monitoring) and check [available credits](https://platform.openai.com/settings/organization/billing/credit-grants). Return defaults to **Back**. **Send one request** authorizes one potentially billable Decisions call with the prompt and applicable notes. It uses the [usual key selection order](#how-the-router-selects-a-key).
+4. When live selection is unavailable, the menu explains why. In a checkout without routing, **Exit and start setup** discards your draft and opens setup. Nothing from the playground is submitted.
+5. Optionally, in an [enabled checkout](#enable-routing-separately), choose **Review live request**. Review any [project notes](#project-settings-and-monitoring) and check [available credits](https://platform.openai.com/settings/organization/billing/credit-grants). Return defaults to **Back**. **Send one request** authorizes one potentially billable Decisions call with the prompt and applicable notes. It uses the [usual key selection order](#how-the-router-selects-a-key).
 
 Compare **Live selection** with your pick and the previous live selection in this session. You'll see the worker profile, Decisions latency and, when reported, input tokens and estimated uncached cost. Edit the prompt to try a variation. Each request requires fresh approval. Your pick and previous selection stay local and never influence the request.
 
@@ -178,6 +197,8 @@ Use **Exit** or Ctrl+C to leave. The playground saves no drafts, history or foll
 ## Set up your API keys
 
 Run `codex-router setup` to get started. Codex Router uses an OpenAI API key to choose a model and reasoning effort for each task. Keep Codex itself signed in with ChatGPT.
+
+After installation, choose **Start verification** to open the [verification guide](#verify-your-first-routed-prompt) in the same project. **Finish setup** is the default. No live prompt is submitted by either option. Paused checkouts stay paused.
 
 Outside a Git project, setup lets you save a **default API key**. Each project uses that key unless you give it its own. If you want a key for just one project, run setup in that project's folder.
 
@@ -584,6 +605,8 @@ The child has its own turn ID. No selection is paired with an observation by tim
 `codex-router history off` pauses both kinds of recording. `codex-router execution off` removes the extra hook while leaving selection history settings alone. Both commands keep previous records. Reinstalling routing starts with the execution hook off, even when reusing settings.
 
 ## Troubleshooting
+
+See [Getting help](../SUPPORT.md) for a short diagnostic checklist and safe issue reporting.
 
 | Symptom                                  | Next step                                                                                                                                                                     |
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |

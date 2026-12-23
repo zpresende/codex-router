@@ -1,0 +1,21 @@
+name: Feature request
+description: Suggest an improvement to Codex Router
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](https://github.com/zpresende/codex-router/blob/main/ROADMAP.md) first. Keep examples synthetic and omit credentials and project details.
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to accomplish?
+      description: Describe the workflow and where it gets difficult.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What would a good result look like?
+      description: Include any constraints on privacy, speed, cost or Git changes.
+    validations:
+      required: true

@@ -1,5 +1,34 @@
 # Changelog
 
+## 1.6.0 — 2026-12-23
+
+Run `codex-router` to open an interactive menu. In a project with routing installed, the menu becomes a dashboard where you can review activity, configure tracking and pause or resume routing.
+
+### Upgrading from 1.5.0
+
+- **Homebrew** — Run `brew upgrade codex-router`.
+- **Standalone macOS CLI** — Run `codex-router update`.
+- **Source build** — [Rebuild the linked checkout](docs/reference.md#build-from-source) with the 1.6.0 source.
+
+Existing Personal and Team installations keep their settings, keys, history and pause state. You can skip setup. Check that `codex-router --version` prints `1.6.0`, then run `codex-router check` in your project.
+
+### Dashboard and command help
+
+- The [dashboard](docs/reference.md#common-commands) shows hook and worktree warnings and repeats them before you resume routing. If the checkout or routing settings change while you confirm a tracking, pause or resume action, the dashboard stops and asks you to review the project again.
+- Use `codex-router setup --help` or `codex-router help setup` for help with a single command. Running `codex-router` without arguments still prints help when any stream is redirected.
+
+### Compatibility and setup
+
+- [`codex-router check`](docs/reference.md#before-setup) checks Codex availability, Git checkout identity, installation options and local storage paths without reading keys, opening databases or sending requests. Use `--json` for scripts. Exit status 1 means something needs review.
+- In a new project, setup checks for Codex before reading credentials. If the CLI is missing, you can view installation instructions, check again or set up only the key. After setup, you can start [guided verification](docs/reference.md#verify-your-first-routed-prompt) in an enabled, unpaused project.
+- Joining a Team project with [Homebrew](docs/reference.md#homebrew)? The menu offers to create the missing hook shortcut through setup and preserves conflicting files and links.
+
+### Demo, playground and support
+
+- The [offline demo](docs/reference.md#offline-demo) adds **Upload labels**, a two-turn recording from the 1.4.0 development benchmark showing how a follow-up moved Sol from Medium to High effort.
+- The [playground](docs/reference.md#routing-playground) explains effort choices and why live selection may be unavailable. In a project without routing, you can discard the draft and go straight to setup.
+- The [support guide](SUPPORT.md) and GitHub issue forms help you troubleshoot and report problems without sharing keys or private project data.
+
 ## 1.5.0 — 2026-12-22
 
 Pause routing in one checkout, watch recent selections in your terminal and try your own prompts in the routing playground without starting a worker.

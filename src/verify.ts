@@ -1,28 +1,17 @@
 import { profileLabel, RouterError, worker } from "./decision";
 import { doctor } from "./doctor";
-import { hash, routerCommand } from "./installation";
+import { routerCommand } from "./installation";
 import { startProbe } from "./probe";
-import {
-  checkoutIdentity,
-  configuration,
-  projectPaths,
-  projectStatus,
-  resumeHint,
-} from "./project";
+import { projectPaths, projectSnapshot, resumeHint } from "./project";
 import { ask, terminal } from "./terminal";
 
 const command = routerCommand + " hook";
 
-// Public status deliberately omits note contents and request timeouts. Bind the
-// guide to all validated settings without exposing those values in its output.
 function verificationState(root: string) {
   const project = projectPaths(root);
-  const local = projectStatus(project);
+  const { local, revision } = projectSnapshot(project);
   if (!local.installed) throw new RouterError("Routing changed. Run codex-router doctor.");
   if (local.paused) throw new RouterError(resumeHint);
-  const revision = hash(
-    JSON.stringify([checkoutIdentity(project), local, configuration(project, local.mode)]),
-  );
   return { project, local, revision };
 }
 

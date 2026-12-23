@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 466" role="img" aria-labelledby="title description">
+  <title id="title">Codex Router offline demo · Upload labels</title>
+  <desc id="description">Sol Low delegated the first edit to Sol Medium and the follow-up to Sol High. Both passed every check. Recorded on the 1.4.0 development checkout.</desc>
+  <style>
+    text { font: 18px ui-monospace, Menlo, Consolas, monospace; fill: #e8edf4 }
+    .hint { fill: #a4b5cb; font-size: 16px }
+    .route { fill: #6ae4ca; font-weight: bold }
+    .task { fill: #ffcf77; font-weight: bold }
+    @media (prefers-reduced-motion: no-preference) {
+      .follow .route { animation: highlight 1.2s .7s ease-out }
+      @keyframes highlight { 40% { fill: #ffcf77 } }
+    }
+  </style>
+  <rect width="920" height="466" rx="18" fill="#101620"/>
+  <g transform="translate(32 34)">
+    <circle r="6" fill="#ff827a"/><circle cx="21" r="6" fill="#ffce76"/><circle cx="42" r="6" fill="#62dab8"/>
+    <text x="79" y="6">codex-router demo</text><text x="856" y="6" class="hint" text-anchor="end">06 / Upload labels</text>
+  </g>
+  <path d="M0 66H920M32 237H888" stroke="#304050"/>
+  <g transform="translate(32 109)">
+    <text class="task">Turn 1/2  Rename a label</text>
+    <text y="35">“Change the completion label to Uploaded. Keep all other labels.”</text>
+    <text y="70" class="route">Sol Low → Sol Medium · 6/6 checks passed</text>
+    <text y="100" class="hint">Decisions 1712 ms · Full turn 32.30 s</text>
+  </g>
+  <g transform="translate(32 278)">
+    <g class="follow">
+      <text class="task">Turn 2/2  Handle file counts</text>
+      <text y="35">“Support file counts and singular or plural labels. Keep the old</text>
+      <text y="62">string inputs working.”</text>
+      <text y="98" class="route">Sol Low → Sol High · 12/12 checks passed</text>
+      <text y="128" class="hint">Decisions 1734 ms · Full turn 42.29 s</text>
+    </g>
+  </g>
+</svg>

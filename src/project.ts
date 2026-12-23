@@ -128,12 +128,19 @@ export function projectRoot(path = process.cwd()) {
   return projectPaths(path).root;
 }
 
+export class MissingHomebrewShortcut extends RouterError {}
+
 // The compiled CLI must not install a hook that would launch a different build.
 // Source tools generate fixtures without relying on the developer's global CLI.
 export function verifyShortcut(home = process.env.HOME ?? "") {
   const shortcut = join(home, ".local/bin/codex-router");
-  if (!isAbsolute(shortcut) || !existsSync(shortcut))
+  if (!isAbsolute(shortcut) || !existsSync(shortcut)) {
+    if (import.meta.dir.startsWith("/$bunfs/") && brewShortcut(home, process.execPath, false))
+      throw new MissingHomebrewShortcut(
+        "Missing Homebrew hook shortcut. Run codex-router setup here to create ~/.local/bin/codex-router.",
+      );
     throw new RouterError("Missing or broken ~/.local/bin/codex-router.");
+  }
   if (!statSync(shortcut).isFile())
     throw new RouterError("Expected a file at ~/.local/bin/codex-router.");
   try {
@@ -345,8 +352,8 @@ const projectSchema = z.object({
   agents: z.looseObject({ enabled: z.boolean().optional() }).optional(),
 });
 
-// User defaults can be overridden by project or session settings. Only doctor
-// reads this file, and it reports the names of disabled switches as advice.
+// User defaults can be overridden by project or session settings. Local checks
+// report the names of disabled switches as advice.
 export function disabledUserFeatures(home: string, codexHome?: string) {
   if (
     codexHome &&
@@ -1070,11 +1077,23 @@ export function status(target: string) {
   return projectStatus(projectPaths(target));
 }
 export function projectStatus(project: ProjectPaths) {
+  return readStatus(project).local;
+}
+
+// Bind confirmations to the exact settings used to build the public status.
+// Neither the settings nor this private revision belongs in CLI results.
+export function projectSnapshot(project: ProjectPaths) {
+  const identity = checkoutIdentity(project);
+  const { local, cfg } = readStatus(project);
+  return { local, revision: hash(JSON.stringify([identity, local, cfg])) };
+}
+
+function readStatus(project: ProjectPaths) {
   const { root } = project;
   const info = installationInfo(root);
-  if (!info) return { root, installed: false as const };
+  if (!info) return { local: { root, installed: false as const } };
   const { cfg, projectConfig, prompt } = installedConfig(project, info);
-  return {
+  const local = {
     root,
     mode: cfg.mode,
     settingsPath: settingsPath(project, cfg.mode),
@@ -1093,4 +1112,5 @@ export function projectStatus(project: ProjectPaths) {
     hookTrust: "Check /hooks in Codex",
     hookNotice: hookAdvice(project, projectConfig, prompt, info),
   };
+  return { local, cfg };
 }

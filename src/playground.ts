@@ -13,7 +13,14 @@ import {
   worker,
   type Send,
 } from "./decision";
-import { checkoutIdentity, projectPaths, resumeHint, routingConfig } from "./project";
+import {
+  checkoutIdentity,
+  findProject,
+  installationInfo,
+  projectPaths,
+  resumeHint,
+  routingConfig,
+} from "./project";
 import { ask, terminal } from "./terminal";
 
 // Fixed evaluation targets. Never use these as a local classifier for new text.
@@ -113,6 +120,7 @@ async function edit(initial: string) {
 }
 
 type Options = {
+  setup?: (root: string) => Promise<void>;
   key?: (root: string) => Promise<string>;
   send?: Send;
 };
@@ -173,6 +181,25 @@ async function live(prompt: string, { key = credential, send }: Options) {
   }
 }
 
+function availability() {
+  try {
+    const project = Bun.which("git") && findProject(process.cwd());
+    if (!project)
+      return { reason: "Live disabled · Open a Git checkout to run codex-router setup." };
+    if (!installationInfo(project.root))
+      return {
+        reason: "Live disabled · Run codex-router setup in this checkout.",
+        project,
+        identity: checkoutIdentity(project),
+      };
+    if (routingConfig(project, process.cwd(), "preview").paused)
+      return { reason: "Live disabled · " + resumeHint };
+    return {};
+  } catch {
+    return { reason: "Live disabled · Check Git and run codex-router doctor." };
+  }
+}
+
 async function pickProfile() {
   const { bold, paragraph } = terminal(process.stdout);
   const family = await ask(
@@ -184,10 +211,17 @@ async function pickProfile() {
     ],
   );
   const model = family === "s" ? models[0] : models[1];
+  const summary = {
+    low: "Direct check",
+    medium: "Linked steps",
+    high: "Edge cases",
+    xhigh: "Experiments",
+    max: "Full audit",
+  };
   const level = await ask(
-    "Consider the hardest step, including verification.",
+    "Choose the hardest step, including verification.",
     "Choose effort",
-    efforts.map((effort, i) => [[String(i + 1)], effort]),
+    efforts.map((effort, i) => [[String(i + 1)], effort + " · " + summary[effort]]),
   );
   const effort = efforts[Number(level) - 1]!;
   const label = profileLabel({ model, effort });
@@ -204,7 +238,7 @@ export async function runPlayground(options: Options = {}) {
     [
       header("Routing playground"),
       paragraph(
-        "Start offline. See which profile we expect for each example, or write your own prompt.",
+        "Examples show fixed targets. Write or edit a prompt to compare profiles yourself. Automatic selection needs an enabled checkout and a paid Decisions request.",
       ),
       muted(paragraph("No workers or history. Live selection requires your approval each time.")),
     ].join("\n"),
@@ -242,17 +276,25 @@ export async function runPlayground(options: Options = {}) {
           ),
         );
       }
+      const access = availability();
+      const actions: [string[], string][] = [
+        [["b"], "Another prompt"],
+        [["e"], "Edit prompt"],
+        [["p"], "Explore a profile"],
+      ];
+      if (!access.reason) actions.push([["l"], "Review live request"]);
+      if (access.project && options.setup) actions.push([["s"], "Exit and start setup"]);
+      actions.push([["q"], "Exit"]);
       const action = await ask(
-        "Live selection requires an enabled checkout.",
+        access.reason ?? "Review the data and cost before sending.",
         "Explore this prompt",
-        [
-          [["b"], "Another prompt"],
-          [["e"], "Edit prompt"],
-          [["p"], "Explore a profile"],
-          [["l"], "Review live request"],
-          [["q"], "Exit"],
-        ],
+        actions,
       );
+      if (action === "s" && access.project && options.setup) {
+        if (checkoutIdentity(projectPaths()) !== access.identity)
+          throw new RouterError("Checkout changed. Run setup in the intended project.");
+        return options.setup(access.project.root);
+      }
       if (action === "q") return;
       if (action === "b") break;
       if (action === "e") editing = true;
